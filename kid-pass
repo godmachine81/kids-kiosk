@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+import hashlib, json, sys
+from pathlib import Path
+
+PINS_FILE = Path("/var/lib/kids-kiosk/pins.json")
+VALID_USERS = ("James", "Maddy", "Michael", "Dad")
+
+def load() -> dict:
+    try:
+        return json.loads(PINS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+def save(d: dict) -> None:
+    PINS_FILE.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+pins = load()
+
+if cmd == "reset" and len(sys.argv) > 2:
+    who = sys.argv[2].capitalize()
+    if who == "All":
+        save({})
+        print("[RESET] Cleared all PINs.")
+    elif who in VALID_USERS:
+        pins.pop(who, None)
+        save(pins)
+        print(f"[RESET] Cleared PIN for {who} — they will set a new PIN on next login.")
+    else:
+        print("Usage: kid-pass reset <James|Maddy|Michael|Dad|all>")
+elif cmd == "set" and len(sys.argv) > 3:
+    who = sys.argv[2].capitalize()
+    pin = sys.argv[3].strip()
+    if who in VALID_USERS and pin.isdigit() and len(pin) >= 4:
+        pins[who] = hashlib.sha256(f"{who}:{pin}".encode("utf-8")).hexdigest()
+        save(pins)
+        print(f"[SET] Updated PIN for {who}.")
+    else:
+        print("Usage: kid-pass set <James|Maddy|Michael|Dad> <4-to-6-digit-pin>")
+else:
+    for u in VALID_USERS:
+        print(f"  {u}: {'ENROLLED' if u in pins else 'NOT SET (will enroll on next login)'}")

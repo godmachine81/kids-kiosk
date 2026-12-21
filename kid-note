@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+import json, sys
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+NOTES_FILE = Path("/var/lib/kids-kiosk/notes.json")
+TZ = ZoneInfo("America/Chicago")
+
+def load() -> list[dict]:
+    try:
+        return json.loads(NOTES_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+def save(notes: list[dict]) -> None:
+    NOTES_FILE.write_text(json.dumps(notes, indent=2) + "\n", encoding="utf-8")
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else "list"
+notes = load()
+
+if cmd == "add" and len(sys.argv) > 2:
+    target = "All"
+    args = sys.argv[2:]
+    if args[0].lower() in ("james", "maddy", "michael", "all") and len(args) > 1:
+        target = args[0].capitalize()
+        args = args[1:]
+    text = " ".join(args).strip()
+    notes.append({"target": target, "text": text, "created_at": datetime.now(TZ).strftime("%Y-%m-%d %I:%M %p %Z"), "read_by": "", "read_at": ""})
+    save(notes)
+    print(f"[ADDED] For {target}: {text}")
+elif cmd == "del" and len(sys.argv) > 2 and sys.argv[2].isdigit():
+    idx = int(sys.argv[2]) - 1
+    if 0 <= idx < len(notes):
+        removed = notes.pop(idx)
+        save(notes)
+        print(f"[DELETED] #{idx+1}: {removed.get('text','')}")
+elif cmd == "clear":
+    if len(sys.argv) > 2 and sys.argv[2] == "read":
+        notes = [n for n in notes if not n.get("read_by")]
+        save(notes)
+        print("[CLEARED] Removed all read notes.")
+    else:
+        save([])
+        print("[CLEARED] All notes cleared.")
+else:
+    if not notes:
+        print("No active notes/chores.")
+    for i, n in enumerate(notes, 1):
+        st = f"READ by {n['read_by']} @ {n['read_at']}" if n.get("read_by") else "UNREAD"
+        print(f"{i}. [{n.get('target','All')}] {n.get('text','')}  -->  ({st})")

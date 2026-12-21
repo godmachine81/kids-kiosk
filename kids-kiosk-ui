@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+import hashlib, json, os, random, subprocess, sys, termios, tty
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+TZ = ZoneInfo("America/Chicago")
+MOTD_FILE = Path("/etc/kids-motd.txt")
+NOTES_FILE = Path("/var/lib/kids-kiosk/notes.json")
+PINS_FILE = Path("/var/lib/kids-kiosk/pins.json")
+PROFILES = {
+    "1": ("James", "kids"),
+    "2": ("Maddy", "kids"),
+    "3": ("Michael", "kids"),
+    "4": ("Dad", "godmachine81"),
+}
+
+def read_key() -> str:
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        return sys.stdin.read(1)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+def read_masked_pin(prompt: str, max_len: int = 6) -> str:
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    buf: list[str] = []
+    while True:
+        ch = read_key()
+        if ch in ("\r", "\n"):
+            print("")
+            return "".join(buf)
+        elif ch in ("\x7f", "\b"):
+            if buf:
+                buf.pop()
+                sys.stdout.write("\b \b")
+                sys.stdout.flush()
+        elif ch == "\x03":
+            print("")
+            return ""
+        elif ch.isdigit() and len(buf) < max_len:
+            buf.append(ch)
+            sys.stdout.write("*")
+            sys.stdout.flush()
+
+def hash_pin(who: str, pin: str) -> str:
+    return hashlib.sha256(f"{who}:{pin}".encode("utf-8")).hexdigest()
+
+def load_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+def save_json(path: Path, data) -> None:
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+def pick_quote() -> str:
+    if MOTD_FILE.is_file():
+        lines = [l.strip() for l in MOTD_FILE.read_text(encoding="utf-8").splitlines() if l.strip()]
+        if lines:
+            return random.choice(lines)
+    return "Dad loves you James, Maddy, and Michael! Have an awesome day!"
+
+def verify_or_enroll_pin(who: str) -> bool:
+    pins = load_json(PINS_FILE, {})
+    if who not in pins:
+        print(f"\nWelcome {who}! Set up your secret 4-digit PIN (you'll see * as you type).")
+        print("(If you ever forget it, kid-pass reset clears it anytime!)")
+        p1 = read_masked_pin("Choose a 4-digit PIN: ")
+        if len(p1) < 4:
+            print("PIN must be at least 4 digits. Returning to menu...")
+            subprocess.run(["sleep", "2"], check=False)
+            return False
+        p2 = read_masked_pin("Type your PIN one more time to confirm: ")
+        if p1 != p2:
+            print("PINs didn't match! Returning to menu...")
+            subprocess.run(["sleep", "2"], check=False)
+            return False
+        pins[who] = hash_pin(who, p1)
+        save_json(PINS_FILE, pins)
+        print(f"Awesome {who}! Your PIN is saved.")
+        return True
+
+    for _ in range(3):
+        entered = read_masked_pin(f"\nEnter {who}'s PIN: ")
+        if hash_pin(who, entered) == pins[who]:
+            return True
+        print("Oops, wrong PIN! Try again.")
+    print("Too many tries — returning to menu...")
+    subprocess.run(["sleep", "2"], check=False)
+    return False
+
+def main() -> None:
+    tty_dev = os.ttyname(sys.stdin.fileno()) if sys.stdin.isatty() else "/dev/tty1"
+    tty_name = tty_dev.replace("/dev/", "")
+
+    while True:
+        now_str = datetime.now(TZ).strftime("%A, %b %d, %Y  |  %I:%M %p %Z")
+        quote = pick_quote()
+        notes = load_json(NOTES_FILE, [])
+        unread_all = [n for n in notes if not n.get("read_by")]
+
+        sys.stdout.write("\033[2J\033[H")
+        print("========================================================================")
+        print(f"  WELCOME JAMES, MADDY & MICHAEL!    {now_str}")
+        print("========================================================================\n")
+        print(f"  * {quote}\n")
+
+        if unread_all:
+            targets = sorted({n.get("target", "All") for n in unread_all})
+            print("------------------------------------------------------------------------")
+            print(f"  [!] DAD LEFT {len(unread_all)} UNREAD NOTE(S) FOR: {', '.join(targets)}")
+            print("      (Pick your name & enter your PIN to read your note!)")
+            print("------------------------------------------------------------------------\n")
+
+        print("  Who is logging in?")
+        print("    [1] James   (Kids Desktop)")
+        print("    [2] Maddy   (Kids Desktop)")
+        print("    [3] Michael (Kids Desktop)")
+        print("    [4] Dad     (godmachine81 Desktop)")
+        print("    [5] Shell Login")
+        print("    [R] Refresh Quote / Time")
+        print("========================================================================")
+        sys.stdout.write("Select [1-5] or [R]: ")
+        sys.stdout.flush()
+
+        ch = read_key().lower()
+        print("")
+        if ch in PROFILES:
+            who, target_user = PROFILES[ch]
+            if not verify_or_enroll_pin(who):
+                continue
+
+            if who != "Dad":
+                my_unread = [
+                    n for n in notes
+                    if not n.get("read_by") and n.get("target", "All").lower() in (who.lower(), "all")
+                ]
+                if my_unread:
+                    print("\n========================================================================")
+                    print(f"  MESSAGE / CHORE FROM DAD FOR {who.upper()}:")
+                    for idx, n in enumerate(my_unread, 1):
+                        print(f"    {idx}. [{n.get('target', 'All')}] {n.get('text', '')}")
+                    print("========================================================================")
+                    sys.stdout.write("\nPress [Y] once you've read Dad's note(s): ")
+                    sys.stdout.flush()
+                    while read_key().lower() != "y":
+                        pass
+                    stamp = datetime.now(TZ).strftime("%Y-%m-%d %I:%M %p %Z")
+                    for n in notes:
+                        if not n.get("read_by") and n.get("target", "All").lower() in (who.lower(), "all"):
+                            n["read_by"] = who
+                            n["read_at"] = stamp
+                    save_json(NOTES_FILE, notes)
+                    print("\nMarked as read! Thanks!")
+
+            print(f"\nHey {who}! Loading {target_user} GNOME Desktop directly (zero GDM)...")
+            subprocess.run(["logger", "-t", "kids-kiosk", f"Direct GNOME started by {who} ({target_user}) on {tty_name}"], check=False)
+            subprocess.run(["sudo", "/usr/local/bin/gnome-kiosk-launch", target_user, tty_dev], check=False)
+        elif ch == "5":
+            sys.stdout.write("\033[2J\033[H")
+            sys.stdout.flush()
+            os.execv("/sbin/agetty", ["/sbin/agetty", "--noclear", tty_name, "linux"])
+
+if __name__ == "__main__":
+    main()
