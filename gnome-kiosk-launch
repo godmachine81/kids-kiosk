@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 set -e
 TARGET_USER="$1"
-TTY_DEV="$2"
 case "$TARGET_USER" in
   kids|godmachine81) ;;
-  *) echo "Invalid user"; exit 1 ;;
+  *) echo "[$(date -Is)] Invalid user: $TARGET_USER" >> /var/log/kids-kiosk.log; exit 1 ;;
 esac
-exec /usr/bin/su -l "$TARGET_USER" -c "export XDG_SESSION_TYPE=wayland; export GDK_BACKEND=wayland; exec /usr/bin/dbus-run-session /usr/bin/gnome-session" <"$TTY_DEV" >"$TTY_DEV" 2>&1
+echo "[$(date -Is)] Starting direct GDM autologin session for $TARGET_USER" >> /var/log/kids-kiosk.log
+printf "[daemon]
+AutomaticLoginEnable=True
+AutomaticLogin=%s
+DefaultSession=gnome.desktop
+" "$TARGET_USER" > /etc/gdm/custom.conf
+systemctl start gdm.service

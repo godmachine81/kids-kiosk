@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+sed -i 's/AutomaticLoginEnable=True/AutomaticLoginEnable=False/' /etc/gdm/custom.conf 2>/dev/null || true
+/usr/bin/systemctl restart kids-kiosk.service
+/usr/bin/chvt 1 2>/dev/null || true
+/usr/bin/systemd-run --no-block /usr/bin/systemctl stop gdm.service
+exit 0

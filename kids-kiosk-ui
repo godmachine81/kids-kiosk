@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import hashlib, json, os, random, subprocess, sys, termios, tty
+import hashlib, traceback, json, os, random, select, subprocess, sys, termios, time, tty
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -15,11 +15,15 @@ PROFILES = {
     "4": ("Dad", "godmachine81"),
 }
 
-def read_key() -> str:
+def read_key(timeout: float | None = None) -> str:
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
     try:
         tty.setraw(fd)
+        if timeout is not None:
+            r, _, _ = select.select([sys.stdin], [], [], timeout)
+            if not r:
+                return ""
         return sys.stdin.read(1)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
@@ -73,12 +77,12 @@ def verify_or_enroll_pin(who: str) -> bool:
         p1 = read_masked_pin("Choose a 4-digit PIN: ")
         if len(p1) < 4:
             print("PIN must be at least 4 digits. Returning to menu...")
-            subprocess.run(["sleep", "2"], check=False)
+            time.sleep(2)
             return False
         p2 = read_masked_pin("Type your PIN one more time to confirm: ")
         if p1 != p2:
             print("PINs didn't match! Returning to menu...")
-            subprocess.run(["sleep", "2"], check=False)
+            time.sleep(2)
             return False
         pins[who] = hash_pin(who, p1)
         save_json(PINS_FILE, pins)
@@ -91,44 +95,69 @@ def verify_or_enroll_pin(who: str) -> bool:
             return True
         print("Oops, wrong PIN! Try again.")
     print("Too many tries — returning to menu...")
-    subprocess.run(["sleep", "2"], check=False)
+    time.sleep(2)
     return False
+
+def draw_screen(quote: str, notes: list[dict]) -> int:
+    now_str = datetime.now(TZ).strftime("%A, %b %d, %Y  |  %I:%M:%S %p %Z")
+    unread_all = [n for n in notes if not n.get("read_by")]
+    lines = [
+        "========================================================================",
+        f"  WELCOME JAMES, MADDY & MICHAEL!   {now_str}",
+        "========================================================================",
+        "",
+        f"  * {quote}",
+        "",
+    ]
+    if unread_all:
+        targets = sorted({n.get("target", "All") for n in unread_all})
+        lines.extend([
+            "------------------------------------------------------------------------",
+            f"  [!] DAD LEFT {len(unread_all)} UNREAD NOTE(S) FOR: {', '.join(targets)}",
+            "      (Pick your name & enter your PIN to read your note!)",
+            "------------------------------------------------------------------------",
+            "",
+        ])
+    lines.extend([
+        "  Who is logging in?",
+        "    [1] James   (Kids Desktop)",
+        "    [2] Maddy   (Kids Desktop)",
+        "    [3] Michael (Kids Desktop)",
+        "    [4] Dad     (godmachine81 Desktop)",
+        "    [5] Shell Login",
+        "    [R] New Quote",
+        "========================================================================",
+    ])
+    sys.stdout.write("\033[?25l\033[2J\033[H" + "\n".join(lines) + "\nSelect [1-5] or [R]: \033[?25h")
+    sys.stdout.flush()
+    return len(lines) + 1
 
 def main() -> None:
     tty_dev = os.ttyname(sys.stdin.fileno()) if sys.stdin.isatty() else "/dev/tty1"
     tty_name = tty_dev.replace("/dev/", "")
 
     while True:
-        now_str = datetime.now(TZ).strftime("%A, %b %d, %Y  |  %I:%M %p %Z")
         quote = pick_quote()
         notes = load_json(NOTES_FILE, [])
-        unread_all = [n for n in notes if not n.get("read_by")]
+        last_quote_t = time.monotonic()
+        prompt_row = draw_screen(quote, notes)
 
-        sys.stdout.write("\033[2J\033[H")
-        print("========================================================================")
-        print(f"  WELCOME JAMES, MADDY & MICHAEL!    {now_str}")
-        print("========================================================================\n")
-        print(f"  * {quote}\n")
+        while True:
+            ch = read_key(timeout=1.0).lower()
+            if ch:
+                break
+            now_t = time.monotonic()
+            new_notes = load_json(NOTES_FILE, [])
+            if (now_t - last_quote_t) >= 60.0 or len(new_notes) != len(notes):
+                quote = pick_quote() if (now_t - last_quote_t) >= 60.0 else quote
+                notes = new_notes
+                last_quote_t = now_t
+                prompt_row = draw_screen(quote, notes)
+            else:
+                now_str = datetime.now(TZ).strftime("%A, %b %d, %Y  |  %I:%M:%S %p %Z")
+                sys.stdout.write(f"\033[?25l\033[2;37H{now_str}   \033[{prompt_row};22H\033[?25h")
+                sys.stdout.flush()
 
-        if unread_all:
-            targets = sorted({n.get("target", "All") for n in unread_all})
-            print("------------------------------------------------------------------------")
-            print(f"  [!] DAD LEFT {len(unread_all)} UNREAD NOTE(S) FOR: {', '.join(targets)}")
-            print("      (Pick your name & enter your PIN to read your note!)")
-            print("------------------------------------------------------------------------\n")
-
-        print("  Who is logging in?")
-        print("    [1] James   (Kids Desktop)")
-        print("    [2] Maddy   (Kids Desktop)")
-        print("    [3] Michael (Kids Desktop)")
-        print("    [4] Dad     (godmachine81 Desktop)")
-        print("    [5] Shell Login")
-        print("    [R] Refresh Quote / Time")
-        print("========================================================================")
-        sys.stdout.write("Select [1-5] or [R]: ")
-        sys.stdout.flush()
-
-        ch = read_key().lower()
         print("")
         if ch in PROFILES:
             who, target_user = PROFILES[ch]
@@ -160,11 +189,16 @@ def main() -> None:
 
             print(f"\nHey {who}! Loading {target_user} GNOME Desktop directly (zero GDM)...")
             subprocess.run(["logger", "-t", "kids-kiosk", f"Direct GNOME started by {who} ({target_user}) on {tty_name}"], check=False)
-            subprocess.run(["sudo", "/usr/local/bin/gnome-kiosk-launch", target_user, tty_dev], check=False)
+            subprocess.run(["/usr/local/bin/gnome-kiosk-launch", target_user, tty_dev], check=False)
         elif ch == "5":
             sys.stdout.write("\033[2J\033[H")
             sys.stdout.flush()
             os.execv("/sbin/agetty", ["/sbin/agetty", "--noclear", tty_name, "linux"])
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        with open("/var/log/kids-kiosk.log", "a") as lf:
+            lf.write(traceback.format_exc() + "\n")
+        raise

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+echo "[$(date -Is)] gdm-idle-reaper started" >> /var/log/kids-kiosk.log
+saw_user=0
+while systemctl is-active --quiet gdm.service; do
+  active_gui=$(loginctl list-sessions --no-legend | awk '{print $1}' | while read -r sid; do
+    [ -z "$sid" ] && continue
+    info=$(loginctl show-session "$sid" -p Type -p State -p Name 2>/dev/null | tr '
+' ' ')
+    case "$info" in
+      *"Type=wayland"*|*"Type=x11"*)
+        case "$info" in
+          *"Name=gdm"*) ;;
+          *"State=active"*|*"State=online"*) echo "$sid" ;;
+        esac
+        ;;
+    esac
+  done | wc -l)
+
+  if [ "${active_gui:-0}" -gt 0 ]; then
+    saw_user=1
+  elif [ "$saw_user" -eq 1 ]; then
+    echo "[$(date -Is)] Graphical user logged out -> stopping GDM and returning tty1 to kids-kiosk" >> /var/log/kids-kiosk.log
+    sed -i 's/AutomaticLoginEnable=True/AutomaticLoginEnable=False/' /etc/gdm/custom.conf 2>/dev/null || true
+    systemctl stop gdm.service
+    systemctl restart kids-kiosk.service
+    chvt 1 2>/dev/null || true
+    exit 0
+  fi
+  sleep 2
+done
