@@ -5,10 +5,44 @@ case "$TARGET_USER" in
   kids|godmachine81) ;;
   *) echo "[$(date -Is)] Invalid user: $TARGET_USER" >> /var/log/kids-kiosk.log; exit 1 ;;
 esac
-echo "[$(date -Is)] Starting direct GDM autologin session for $TARGET_USER" >> /var/log/kids-kiosk.log
+
+# Check if TARGET_USER already has a live Wayland/X11 graphical session
+existing_sid=""
+existing_vt=""
+while read -r sid; do
+  [ -z "$sid" ] && continue
+  info=$(loginctl show-session "$sid" -p Name -p Type -p VTNr -p State 2>/dev/null | tr '
+' ' ')
+  case "$info" in
+    *"Name=$TARGET_USER"*)
+      case "$info" in
+        *"Type=wayland"*|*"Type=x11"*)
+          existing_sid="$sid"
+          existing_vt=$(echo "$info" | grep -oE 'VTNr=[0-9]+' | cut -d= -f2)
+          break
+          ;;
+      esac
+      ;;
+  esac
+done < <(loginctl list-sessions --no-legend | awk '{print $1}')
+
+if [ -n "$existing_sid" ] && [ -n "$existing_vt" ] && [ "$existing_vt" != "0" ]; then
+  echo "[$(date -Is)] Resuming existing session $existing_sid for $TARGET_USER on VT $existing_vt" >> /var/log/kids-kiosk.log
+  loginctl unlock-session "$existing_sid" 2>/dev/null || true
+  chvt "$existing_vt"
+  exit 0
+fi
+
+echo "[$(date -Is)] Starting new direct GDM autologin session for $TARGET_USER" >> /var/log/kids-kiosk.log
 printf "[daemon]
 AutomaticLoginEnable=True
 AutomaticLogin=%s
 DefaultSession=gnome.desktop
 " "$TARGET_USER" > /etc/gdm/custom.conf
-systemctl start gdm.service
+
+if systemctl is-active --quiet gdm.service; then
+  # Trigger GDM transient display for second user while first user stays alive on their VT
+  gdbus call --system --dest org.gnome.DisplayManager --object-path /org/gnome/DisplayManager/LocalDisplayFactory --method org.gnome.DisplayManager.LocalDisplayFactory.CreateTransientDisplay >/dev/null 2>&1 || systemctl restart gdm.service
+else
+  systemctl start gdm.service
+fi

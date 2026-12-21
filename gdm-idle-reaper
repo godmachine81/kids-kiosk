@@ -1,30 +1,46 @@
 #!/usr/bin/env bash
-echo "[$(date -Is)] gdm-idle-reaper started" >> /var/log/kids-kiosk.log
+echo "[$(date -Is)] gdm-idle-reaper (multi-session + switch-user bounce) started" >> /var/log/kids-kiosk.log
 saw_user=0
+last_gdm_sid=""
+
 while systemctl is-active --quiet gdm.service; do
-  active_gui=$(loginctl list-sessions --no-legend | awk '{print $1}' | while read -r sid; do
+  user_sessions=0
+  gdm_sid=""
+
+  while read -r sid; do
     [ -z "$sid" ] && continue
-    info=$(loginctl show-session "$sid" -p Type -p State -p Name 2>/dev/null | tr '
+    info=$(loginctl show-session "$sid" -p Type -p State -p Name -p VTNr 2>/dev/null | tr '
 ' ' ')
     case "$info" in
       *"Type=wayland"*|*"Type=x11"*)
-        case "$info" in
-          *"Name=gdm"*) ;;
-          *"State=active"*|*"State=online"*) echo "$sid" ;;
-        esac
+        if echo "$info" | grep -q "Name=gdm"; then
+          if echo "$info" | grep -q "State=active"; then
+            gdm_sid="$sid"
+          fi
+        else
+          user_sessions=$((user_sessions + 1))
+        fi
         ;;
     esac
-  done | wc -l)
+  done < <(loginctl list-sessions --no-legend | awk '{print $1}')
 
-  if [ "${active_gui:-0}" -gt 0 ]; then
+  if [ "$user_sessions" -gt 0 ]; then
     saw_user=1
+    # If GDM greeter became active while a user is already logged in (Switch User clicked), bounce back to tty1 kiosk!
+    if [ -n "$gdm_sid" ] && [ "$gdm_sid" != "$last_gdm_sid" ]; then
+      last_gdm_sid="$gdm_sid"
+      sleep 0.5
+      sed -i 's/AutomaticLoginEnable=True/AutomaticLoginEnable=False/' /etc/gdm/custom.conf 2>/dev/null || true
+      systemctl restart kids-kiosk.service
+      chvt 1 2>/dev/null || true
+    fi
   elif [ "$saw_user" -eq 1 ]; then
-    echo "[$(date -Is)] Graphical user logged out -> stopping GDM and returning tty1 to kids-kiosk" >> /var/log/kids-kiosk.log
+    echo "[$(date -Is)] All graphical users logged out -> stopping GDM and returning tty1 to kids-kiosk" >> /var/log/kids-kiosk.log
     sed -i 's/AutomaticLoginEnable=True/AutomaticLoginEnable=False/' /etc/gdm/custom.conf 2>/dev/null || true
     systemctl stop gdm.service
     systemctl restart kids-kiosk.service
     chvt 1 2>/dev/null || true
     exit 0
   fi
-  sleep 2
+  sleep 1
 done
