@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+sed -i 's/AutomaticLoginEnable=True/AutomaticLoginEnable=False/' /etc/gdm/custom.conf 2>/dev/null || true
+remaining=$(loginctl list-sessions --no-legend | awk '{print $1}' | xargs -r -n1 loginctl show-session -p Type -p Name 2>/dev/null | tr '
+' ' ' | grep -E "Type=(wayland|x11)" | grep -vc "Name=gdm" || true)
+/usr/bin/systemctl restart kids-kiosk.service
+/usr/bin/chvt 1 2>/dev/null || true
+if [ "${remaining:-0}" -eq 0 ]; then
+  /usr/bin/systemd-run --no-block /usr/bin/systemctl stop gdm.service
+fi
+exit 0

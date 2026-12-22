@@ -1,0 +1,24 @@
+# ── Real configuration (contains family names & Linux usernames) ─────────
+config.json
+*.config.json
+!config.example.json
+
+# ── Runtime state (PIN hashes, notes, logs) ──────────────────────────────
+pins.json
+notes.json
+*.pin
+*.pinhash
+state/
+*.log
+
+# ── Quote packs (real packs may contain personal quotes; examples are OK) ─
+quotes/*.txt
+!quotes/example-*.txt
+
+# ── Python ────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+
+# ── Misc ──────────────────────────────────────────────────────────────────
+.env
+*~

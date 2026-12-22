@@ -1,0 +1,561 @@
+#!/usr/bin/env python3
+"""kid-sysmon — the htop-style system health collector for the kiosk sidebar.
+
+Reads CPU, memory, load average, uptime, logged-in sessions and the top
+processes from the local ``/proc`` filesystem (stdlib only). Remote hosts can
+be added through the config's ``sidebar.hosts`` list; each host is polled over
+a non-interactive SSH connection with a hard timeout, and unreachable hosts
+are shown as OFFLINE instead of blocking the kiosk.
+
+An optional ai-bridge health/quota gauge (``aibridge_monitor`` config section)
+fetches ``<url>/admin/quotas`` with stdlib ``urllib.request`` on every sidebar
+refresh (1.5 s timeout, zero extra dependencies) and renders one compact pool
+status line in the sidebar.
+
+Standalone usage (prints a machine-readable snapshot):
+
+    kid-sysmon [--no-color]
+
+The kiosk UI imports ``collect_all`` / ``parse_snapshot`` / ``render_sidebar``
+from this module to draw the right-hand (or stacked) sidebar pane.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+__all__ = [
+    "collect_local",
+    "collect_remote",
+    "collect_all",
+    "collect_aibridge",
+    "aibridge_pool_summary",
+    "parse_snapshot",
+    "render_aibridge_section",
+    "render_sidebar",
+    "snapshot_to_text",
+    "AIBRIDGE_QUOTAS_PATH",
+    "AIBRIDGE_TIMEOUT_S",
+    "BAR_WIDTH",
+]
+
+PAGE_KB = os.sysconf("SC_PAGE_SIZE") // 1024 if hasattr(os, "sysconf") else 4
+BAR_WIDTH = 12
+SSH_TIMEOUT_S = 4.0
+PROC_SAMPLE_S = 0.35
+AIBRIDGE_TIMEOUT_S = 1.5
+AIBRIDGE_QUOTAS_PATH = "/admin/quotas"
+
+_ANSI = {
+    "green": "\033[32m",
+    "yellow": "\033[33m",
+    "red": "\033[31m",
+    "bold": "\033[1m",
+    "dim": "\033[2m",
+    "reset": "\033[0m",
+}
+
+
+# ---------------------------------------------------------------------------
+# /proc readers
+# ---------------------------------------------------------------------------
+
+def _read_cpu_ticks() -> tuple[int, int] | None:
+    """(total, idle) jiffies from the aggregate ``cpu`` line of /proc/stat."""
+    try:
+        with open("/proc/stat", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("cpu "):
+                    parts = [int(x) for x in line.split()[1:]]
+                    if len(parts) < 4:
+                        return None
+                    idle = parts[3] + (parts[4] if len(parts) > 4 else 0)  # idle + iowait
+                    return sum(parts), idle
+    except OSError:
+        pass
+    return None
+
+
+def _cpu_percent(sample_s: float = PROC_SAMPLE_S) -> float:
+    first = _read_cpu_ticks()
+    if first is None:
+        return 0.0
+    time.sleep(sample_s)
+    second = _read_cpu_ticks()
+    if second is None:
+        return 0.0
+    dt = second[0] - first[0]
+    di = second[1] - first[1]
+    if dt <= 0:
+        return 0.0
+    return max(0.0, min(100.0, 100.0 * (dt - di) / dt))
+
+
+def _read_mem() -> tuple[float, float]:
+    """(total_mb, used_mb) from /proc/meminfo (used = total - available)."""
+    info: dict[str, int] = {}
+    try:
+        with open("/proc/meminfo", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                key, _, rest = line.partition(":")
+                try:
+                    info[key.strip()] = int(rest.split()[0])
+                except (ValueError, IndexError):
+                    continue
+    except OSError:
+        return 0.0, 0.0
+    total_kb = info.get("MemTotal", 0)
+    avail_kb = info.get("MemAvailable", info.get("MemFree", 0))
+    return total_kb / 1024.0, max(0.0, (total_kb - avail_kb)) / 1024.0
+
+
+def _read_loadavg() -> tuple[float, float, float] | None:
+    try:
+        with open("/proc/loadavg", encoding="utf-8", errors="replace") as fh:
+            a, b, c = fh.read().split()[:3]
+            return float(a), float(b), float(c)
+    except (OSError, ValueError):
+        return None
+
+
+def _read_uptime() -> float:
+    try:
+        with open("/proc/uptime", encoding="utf-8", errors="replace") as fh:
+            return float(fh.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0.0
+
+
+def _proc_entries() -> list[tuple[int, str, int, int]]:
+    """(pid, name, utime+stime, rss_kb) for every readable process."""
+    out: list[tuple[int, str, int, int]] = []
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return out
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as fh:
+                stat = fh.read()
+            rparen = stat.rfind(")")
+            if rparen < 0:
+                continue
+            name = stat[stat.find("(") + 1:rparen]
+            fields = stat[rparen + 1:].split()
+            ticks = int(fields[11]) + int(fields[12])  # utime + stime
+            rss_kb = int(fields[21]) * PAGE_KB
+            out.append((int(pid), name, ticks, rss_kb))
+        except (OSError, ValueError, IndexError):
+            continue
+    return out
+
+
+def _top_processes(n: int = 10) -> list[dict]:
+    """Top *n* processes by CPU% (second sample) with RSS as the tie-break."""
+    first = {pid: t for pid, _, t, _ in _proc_entries()}
+    time.sleep(PROC_SAMPLE_S)
+    total_mb, _ = _read_mem()
+    rows: list[dict] = []
+    for pid, name, ticks, rss_kb in _proc_entries():
+        prev = first.get(pid)
+        cpu = 0.0
+        if prev is not None:
+            elapsed = PROC_SAMPLE_S * (os.cpu_count() or 1)
+            cpu = max(0.0, min(100.0, 100.0 * (ticks - prev) / elapsed)) if elapsed > 0 else 0.0
+        rows.append({
+            "pid": pid,
+            "name": name[:14],
+            "cpu": cpu,
+            "mem": (100.0 * rss_kb / 1024.0 / total_mb) if total_mb > 0 else 0.0,
+        })
+    rows.sort(key=lambda r: (-r["cpu"], -r["mem"]))
+    return rows[:n]
+
+
+def _sessions() -> list[str]:
+    """Short 'user on tty' lines from who, falling back to loginctl."""
+    try:
+        out = subprocess.run(["who"], capture_output=True, text=True, timeout=3).stdout
+        lines = []
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                lines.append(f"{parts[0]} on {parts[1]}")
+        if lines:
+            return lines[:4]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        out = subprocess.run(
+            ["loginctl", "list-sessions", "--no-legend"],
+            capture_output=True, text=True, timeout=3,
+        ).stdout
+        return [l.strip() for l in out.splitlines() if l.strip()][:4]
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+# ---------------------------------------------------------------------------
+# Collection
+# ---------------------------------------------------------------------------
+
+def collect_local() -> dict:
+    """Snapshot of this machine (takes ~0.4 s for the two CPU samples)."""
+    total_mb, used_mb = _read_mem()
+    return {
+        "name": os.uname().nodename,
+        "cpu": _cpu_percent(),
+        "mem_total": total_mb,
+        "mem_used": used_mb,
+        "load": _read_loadavg(),
+        "uptime": _read_uptime(),
+        "procs": _top_processes(),
+        "sessions": _sessions(),
+    }
+
+
+_REMOTE_CMD = (
+    "cat /proc/loadavg; "
+    "grep -E '^Mem(Total|Available):' /proc/meminfo; "
+    "cat /proc/uptime; "
+    "ps -eo pid=,comm=,%cpu=,%mem= --sort=-%cpu | head -10"
+)
+
+
+def collect_remote(ssh_target: str, name: str | None = None) -> dict:
+    """Snapshot of *ssh_target* matching collect_local() schema; never raises."""
+    remote_py = (
+        "import json, time; "
+        "cpu_s = lambda: [int(x) for x in open('/proc/stat').readline().split()[1:]]; "
+        "c1 = cpu_s(); time.sleep(0.15); c2 = cpu_s(); "
+        "dt = sum(c2) - sum(c1); di = (c2[3] + (c2[4] if len(c2) > 4 else 0)) - (c1[3] + (c1[4] if len(c1) > 4 else 0)); "
+        "cpu = round(max(0.0, min(100.0, 100.0 * (dt - di) / dt)), 1) if dt > 0 else 0.0; "
+        "mi = dict((l.split(':')[0], int(l.split()[1])) for l in open('/proc/meminfo') if len(l.split()) >= 2); "
+        "tot = mi.get('MemTotal', 0) / 1024.0; avail = mi.get('MemAvailable', mi.get('MemFree', 0)) / 1024.0; "
+        "used = max(0.0, tot - avail); "
+        "up = float(open('/proc/uptime').read().split()[0]); "
+        "la = [float(x) for x in open('/proc/loadavg').read().split()[:3]]; "
+        "print(json.dumps({'cpu': cpu, 'cpu_pct': cpu, 'mem_total': tot, 'mem_used': used, 'mem_total_mb': tot, 'mem_used_mb': used, 'uptime': up, 'uptime_s': up, 'load': la, 'loadavg': la}))"
+    )
+    try:
+        proc = subprocess.run(
+            ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3",
+             ssh_target, f"python3 -c {remote_py!r}"],
+            capture_output=True, text=True, timeout=max(5.0, float(SSH_TIMEOUT_S)),
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {"name": name or ssh_target, "offline": True}
+        data = json.loads(proc.stdout.strip().splitlines()[-1])
+        data["name"] = name or ssh_target
+        data.setdefault("procs", [])
+        data.setdefault("sessions", [])
+        return data
+    except Exception:
+        return {"name": name or ssh_target, "offline": True}
+def collect_all(hosts: list[dict] | None = None) -> list[dict]:
+    """Local snapshot first, then every configured remote host."""
+    results = [collect_local()]
+    for h in hosts or []:
+        results.append(collect_remote(h.get("ssh_target", ""), h.get("name")))
+    return results
+
+
+# ---------------------------------------------------------------------------
+# ai-bridge health/quota gauge (optional; stdlib urllib only)
+# ---------------------------------------------------------------------------
+
+def collect_aibridge(monitor: dict | None) -> dict | None:
+    """Fetch the ai-bridge quota snapshot over HTTP; never raises.
+
+    Returns ``None`` when the gauge is disabled or unconfigured, ``{"online":
+    False}`` when the gateway cannot be reached (connection refused, timeout,
+    HTTP error, malformed JSON), or the parsed payload with ``"online": True``
+    on success. The request uses a hard 1.5 s timeout so a wedged gateway can
+    never stall the sidebar refresh.
+    """
+    if not isinstance(monitor, dict) or not monitor.get("enabled"):
+        return None
+    url = str(monitor.get("url", "")).rstrip("/") + AIBRIDGE_QUOTAS_PATH
+    req = urllib.request.Request(url, headers={
+        "Accept": "application/json",
+        "User-Agent": "kids-kiosk-sysmon/1.0",
+    })
+    api_key = str(monitor.get("api_key") or "").strip()
+    if api_key:
+        req.add_header("Authorization", f"Bearer {api_key}")
+    try:
+        with urllib.request.urlopen(req, timeout=AIBRIDGE_TIMEOUT_S) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:  # any failure means a red gauge, never a crashed kiosk
+        return {"online": False}
+    if not isinstance(payload, dict):
+        return {"online": False}
+    payload["online"] = True
+    return payload
+
+
+def aibridge_pool_summary(data: dict | None) -> dict:
+    """Roll an ai-bridge quota snapshot up into one pool gauge (pure, no I/O).
+
+    Sums the *usable* remaining requests across enabled providers. A provider's
+    remaining requests only count when they sit above its ``min_remaining_pct``
+    soft-throttle threshold — below that the gateway would not route to it, so
+    those requests are not really usable. Providers without rate-limit headers
+    fall back to their ``max_requests_per_day`` budget. ``throttled`` is True
+    when any enabled provider reports itself throttled.
+    """
+    out = {"online": False, "pct": 0.0, "remaining": 0, "throttled": False,
+           "providers": 0}
+    if not isinstance(data, dict) or not data.get("online"):
+        return out
+    limits = data.get("limits") if isinstance(data.get("limits"), dict) else {}
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    total_rem = 0.0
+    total_lim = 0.0
+    any_throttled = False
+    providers = 0
+    for prov, lim in limits.items():
+        if not isinstance(lim, dict) or not bool(lim.get("enabled", True)):
+            continue
+        providers += 1
+        use = usage.get(prov) if isinstance(usage.get(prov), dict) else {}
+        if bool(use.get("throttled", False)):
+            any_throttled = True
+        try:
+            min_pct = float(lim.get("min_remaining_pct", 15.0))
+        except (TypeError, ValueError):
+            min_pct = 15.0
+        rem = use.get("header_rem_req")
+        lim_req = use.get("header_lim_req")
+        if isinstance(rem, (int, float)) and isinstance(lim_req, (int, float)) and lim_req > 0:
+            total_lim += float(lim_req)
+            if 100.0 * float(rem) / float(lim_req) > min_pct:
+                total_rem += float(rem)
+            continue
+        max_rpd = lim.get("max_requests_per_day", 0)
+        if isinstance(max_rpd, (int, float)) and max_rpd > 0:
+            try:
+                today = float(use.get("requests_today") or 0)
+            except (TypeError, ValueError):
+                today = 0.0
+            remaining = max(0.0, float(max_rpd) - today)
+            total_lim += float(max_rpd)
+            if 100.0 * remaining / float(max_rpd) > min_pct:
+                total_rem += remaining
+    out["online"] = True
+    out["remaining"] = int(total_rem)
+    out["throttled"] = any_throttled
+    out["providers"] = providers
+    if total_lim > 0:
+        out["pct"] = max(0.0, min(100.0, 100.0 * total_rem / total_lim))
+    return out
+
+
+def render_aibridge_section(data: dict | None, width: int, color: bool) -> list[str]:
+    """One compact ``AI-Bridge: ...`` status line that always fits *width*.
+
+    Canonical format (needs ~54 columns)::
+
+        AI-Bridge: ● UP | Pool [||||||||||..] 84% (13000 left)
+
+    Narrower panes drop the request count, then the bar, then the percentage,
+    so the gauge degrades gracefully instead of overflowing the sidebar box.
+    Colour: red < 15% or unreachable (an absolute floor), else green > 40%
+    with no provider throttled, else amber (15-40%, or any provider throttled).
+    """
+    if not data:
+        return []
+    s = aibridge_pool_summary(data)
+    if not s["online"]:
+        status, tone = "DOWN", _ANSI["red"]
+    elif s["pct"] < 15.0:
+        status, tone = "UP", _ANSI["red"]
+    elif s["pct"] > 40.0 and not s["throttled"]:
+        status, tone = "UP", _ANSI["green"]
+    else:
+        status, tone = "UP", _ANSI["yellow"]
+    pct = s["pct"]
+    filled = int(round(BAR_WIDTH * pct / 100.0))
+    bar = "|" * filled + "." * (BAR_WIDTH - filled)
+    head = f"AI-Bridge: ● {status}"
+    for line in (
+        f"{head} | Pool [{bar}] {pct:.0f}% ({s['remaining']} left)",
+        f"{head} | Pool [{bar}] {pct:.0f}%",
+        f"{head} {pct:.0f}% ({s['remaining']} left)",
+        f"{head} {pct:.0f}%",
+        head,
+    ):
+        if _visible_len(line) <= width:
+            break
+    else:
+        line = head  # the bare head always fits (render_sidebar enforces width >= 20)
+    return [tone + line + _ANSI["reset"]] if color else [line]
+
+
+# ---------------------------------------------------------------------------
+# Snapshot text format (used for the SSH remote path)
+# ---------------------------------------------------------------------------
+
+def snapshot_to_text(data: dict) -> str:
+    load = data.get("load") or (0.0, 0.0, 0.0)
+    lines = [
+        f"LOAD {load[0]:.2f} {load[1]:.2f} {load[2]:.2f}",
+        f"MEM {data.get('mem_total', 0.0):.0f} {data.get('mem_used', 0.0):.0f}",
+        f"UPTIME {data.get('uptime', 0.0):.0f}",
+        f"CPU {data.get('cpu', 0.0):.1f}",
+    ]
+    for p in data.get("procs", []):
+        lines.append(f"PROC {p['pid']} {p['name']} {p['cpu']:.1f} {p['mem']:.1f}")
+    return "\n".join(lines) + "\n"
+
+
+def parse_snapshot(text: str) -> dict:
+    data: dict = {"procs": [], "sessions": []}
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        tag = parts[0]
+        try:
+            if tag == "LOAD" and len(parts) >= 4:
+                data["load"] = (float(parts[1]), float(parts[2]), float(parts[3]))
+            elif tag == "MEM" and len(parts) >= 3:
+                data["mem_total"], data["mem_used"] = float(parts[1]), float(parts[2])
+            elif tag == "UPTIME" and len(parts) >= 2:
+                data["uptime"] = float(parts[1])
+            elif tag == "CPU" and len(parts) >= 2:
+                data["cpu"] = float(parts[1])
+            elif tag == "PROC" and len(parts) >= 5:
+                data["procs"].append({
+                    "pid": int(parts[1]), "name": parts[2],
+                    "cpu": float(parts[3]), "mem": float(parts[4]),
+                })
+        except ValueError:
+            continue
+    return data
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
+def _fmt_uptime(seconds: float) -> str:
+    seconds = int(seconds)
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes = rest // 60
+    if days:
+        return f"{days}d {hours}h"
+    if hours:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m"
+
+
+def _bar(pct: float, width: int, color: bool) -> str:
+    pct = max(0.0, min(100.0, pct))
+    filled = int(round(width * pct / 100.0))
+    if not color:
+        return "[" + "#" * filled + "-" * (width - filled) + f"] {pct:3.0f}%"
+    tone = _ANSI["green"] if pct < 60 else (_ANSI["yellow"] if pct < 85 else _ANSI["red"])
+    return (f"{tone}[{'█' * filled}{'░' * (width - filled)}] {pct:3.0f}%{_ANSI['reset']}")
+
+
+def _host_section(data: dict, width: int, color: bool) -> list[str]:
+    name = str(data.get("name", "?"))[:width - 2]
+    if data.get("offline"):
+        return [f"{_ANSI['bold'] if color else ''}{name}{_ANSI['reset'] if color else ''}",
+                f"  {_ANSI['red'] if color else ''}OFFLINE{_ANSI['reset'] if color else ''}"]
+
+    lines: list[str] = []
+    b = _ANSI["bold"] if color else ""
+    r = _ANSI["reset"] if color else ""
+    lines.append(f"{b}{name}{r}")
+
+    cpu = float(data.get("cpu", 0.0))
+    lines.append(f"  CPU {_bar(cpu, BAR_WIDTH, color)}")
+
+    load = data.get("load")
+    if load:
+        lines.append(f"  Load {load[0]:.2f} {load[1]:.2f} {load[2]:.2f}")
+
+    total = float(data.get("mem_total", 0.0))
+    used = float(data.get("mem_used", 0.0))
+    mem_pct = (100.0 * used / total) if total > 0 else 0.0
+    lines.append(f"  RAM {_bar(mem_pct, BAR_WIDTH, color)}")
+    lines.append(f"  {_fmt_uptime(float(data.get('uptime', 0.0)))} up"
+                 f"  {used / 1024.0:.1f}/{total / 1024.0:.1f} GiB")
+
+    procs = data.get("procs") or []
+    if procs:
+        lines.append(f"  {b}Top CPU{r}")
+        for p in procs[:6]:
+            lines.append(f"  {p['cpu']:5.1f}% {p['name'][:width - 10]}")
+
+    sessions = data.get("sessions") or []
+    if sessions:
+        lines.append(f"  {b}Sessions{r}")
+        for s in sessions[:3]:
+            lines.append(f"  {s[:width - 2]}")
+    return lines
+
+
+def render_sidebar(hosts_data: list[dict], width: int, color: bool = True,
+                   aibridge: dict | None = None) -> list[str]:
+    """Full sidebar block (including its border) at exactly *width* columns.
+
+    *aibridge* is an optional ai-bridge quota snapshot (see :func:`collect_aibridge`);
+    when present it is appended as a final ``AI-Bridge: ...`` status line.
+    """
+    width = max(width, 20)
+    inner = width - 4  # space for '│ ' prefix and ' │' suffix
+    sections = [_host_section(d, inner, color) for d in hosts_data] if hosts_data else []
+    if aibridge:
+        sections.append(render_aibridge_section(aibridge, inner, color))
+    if not sections:
+        sections = [[]]
+    body: list[str] = []
+    for i, sec in enumerate(sections):
+        if i:
+            body.append("─" * inner)
+        body.extend(sec or ["(no data)"])
+
+    out = ["┌" + "─" * (width - 2) + "┐"]
+    for line in body:
+        out.append("│ " + line + " " * max(0, inner - _visible_len(line)) + " │")
+    out.append("└" + "─" * (width - 2) + "┘")
+    return out
+
+
+def _visible_len(line: str) -> int:
+    """Length of *line* ignoring ANSI escape sequences."""
+    out, i = 0, 0
+    while i < len(line):
+        if line[i] == "\033":
+            j = line.find("m", i)
+            i = len(line) if j < 0 else j + 1
+        else:
+            out += 1
+            i += 1
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Standalone mode
+# ---------------------------------------------------------------------------
+
+def main(argv: list[str]) -> int:
+    """Print a machine-readable snapshot (used by remote SSH polling)."""
+    print(snapshot_to_text(collect_local()), end="")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Exception as exc:  # keep the kiosk alive no matter what
+        print(f"kid-sysmon: {exc}", file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,74 @@
+{
+  "_about": "Example kids-kiosk configuration. Copy this file to ~/.config/kids-kiosk/config.json (or point at it with --config / KIDS_KIOSK_CONFIG) and edit it for your family. Keys whose name starts with '_' are documentation and are ignored. Never commit your real config.json — it contains your family's names and Linux usernames.",
+
+  "timezone": "America/New_York",
+
+  "paths": {
+    "state_dir": "~/.local/share/kids-kiosk",
+    "quotes_dir": "~/.config/kids-kiosk/quotes",
+    "_log_dir": "Optional directory for session.log and <user>.log (every GNOME/shell login and logout with durations). Defaults to <state_dir>/logs; set e.g. /var/log/kids-kiosk if writable by the kiosk user."
+  },
+
+  "profiles": [
+    { "key": "1", "display_name": "Alex",   "target_user": "kids",   "role": "kid",   "desktop_label": "Kids Desktop" },
+    { "key": "2", "display_name": "Riley",  "target_user": "kids",   "role": "kid",   "desktop_label": "Kids Desktop" },
+    { "key": "3", "display_name": "Sam",    "target_user": "kids",   "role": "kid",   "desktop_label": "Kids Desktop" },
+    { "key": "4", "display_name": "Jordan", "target_user": "jordan", "role": "admin", "desktop_label": "Admin Desktop" }
+  ],
+
+  "rules": {
+    "pin_min_digits": 4,
+    "pin_max_digits": 6,
+    "pin_max_attempts": 3,
+    "quote_refresh_seconds": 60,
+    "allow_shell_login": true,
+    "shell_login_key": "5",
+    "quote_key": "r",
+    "launcher": "/usr/local/bin/gnome-kiosk-launch"
+  },
+
+  "quotes": {
+    "active_pack": "family",
+    "fallback": "Have an awesome day!"
+  },
+
+  "banner": {
+    "_ascii_header": "Optional ASCII art shown full-width at the very top (list of lines, or one multi-line string). Defaults to the IRONCORE LABS header when omitted.",
+    "ascii_header": [
+      "+----------------------------------------------+",
+      "|          F A M I L Y   K I O S K             |",
+      "+----------------------------------------------+",
+      "",
+      "[ W E L C O M E   H O M E ]"
+    ]
+  },
+
+  "sidebar": {
+    "_about": "htop-style system monitor pane. Sits to the right of the menu when the terminal is at least min_width columns wide; otherwise it stacks underneath. hosts adds remote machines polled over SSH (shown OFFLINE when unreachable).",
+    "enabled": true,
+    "width": 34,
+    "min_width": 100,
+    "refresh_seconds": 5,
+    "hosts": []
+  },
+
+  "aibridge_monitor": {
+    "_about": "Optional ai-bridge health/quota gauge in the sidebar. When enabled, every sidebar refresh fetches <url>/admin/quotas (stdlib urllib, 1.5 s timeout) and shows one compact pool line: green > 40%, amber 15-40% or any provider throttled, red < 15% or unreachable. api_key is sent as 'Authorization: Bearer <key>' when set.",
+    "enabled": false,
+    "url": "http://localhost:9000",
+    "api_key": ""
+  },
+
+  "footer": {
+    "_about": "Full-width attribution line pinned to the bottom of the screen. clickable is always false on the TTY kiosk (kept for config completeness).",
+    "text": "Your Organization  •  Your Name  •  you@example.com",
+    "clickable": false
+  },
+
+  "chores": {
+    "default_target": "All",
+    "seed": [
+      { "target": "All", "text": "Example chore: wipe down the kitchen table after breakfast" }
+    ]
+  }
+}

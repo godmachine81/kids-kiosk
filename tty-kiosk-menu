@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Launch the kiosk welcome UI. Any extra arguments (e.g. --config PATH) are
+# passed straight through to kids-kiosk-ui.
+exec /usr/bin/python3 /usr/local/bin/kids-kiosk-ui "$@"
