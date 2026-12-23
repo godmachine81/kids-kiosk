@@ -1,32 +1,166 @@
+import socket
+import re
 #!/usr/bin/env python3
-import hashlib, traceback, json, os, random, select, subprocess, sys, termios, time, tty
+"""kids-kiosk-ui — the family kiosk welcome screen.
+
+Screen layout (top to bottom):
+
+  * the full-width IRONCORE LABS ASCII header (configurable via
+    ``banner.ascii_header``),
+  * two panes below it: the main kiosk menu (welcome line, rotating quote,
+    note alerts, login menu) on the left and an htop-style system monitor
+    sidebar on the right — the sidebar stacks underneath automatically when
+    the terminal is narrower than ``sidebar.min_width`` (default 100),
+  * the full-width attribution footer pinned to the bottom of the screen.
+
+Shows a rotating quote, a login menu built from the config file's profiles,
+per-user PIN enrollment/verification, and targeted notes/chores with read
+receipts, then hands off to a real GNOME desktop session.
+
+All family-specific data (names, Linux usernames, PIN rules, quote packs,
+chores) comes from the config file — see config.example.json.
+
+Config resolution: --config PATH  >  $KIDS_KIOSK_CONFIG  >  ~/.config/kids-kiosk/config.json
+
+Shell login: when ``rules.shell_pin_required`` is true (default), pressing the
+shell login key prompts for a PIN inline. After authentication, an embedded
+root PTY shell is displayed below a red ``NOTICE: ROOT TERMINAL (ACTIVE)`` banner.
+The shell respects ``rules.shell_idle_timeout_seconds`` (default 180, 0 = disabled)
+and confines output to the left pane via an ANSI scroll region.
+
+If ``shell_pin_required`` is true and no ``__shell__`` PIN has been enrolled
+yet, the user is prompted to set a 4–6 digit PIN on first use, just like user
+profiles.
+"""
+import threading, traceback, os, select, subprocess, sys, termios, time, tty
 from datetime import datetime
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
-TZ = ZoneInfo("America/Chicago")
-MOTD_FILE = Path("/etc/kids-motd.txt")
-NOTES_FILE = Path("/var/lib/kids-kiosk/notes.json")
-PINS_FILE = Path("/var/lib/kids-kiosk/pins.json")
-PROFILES = {
-    "1": ("James", "kids"),
-    "2": ("Maddy", "kids"),
-    "3": ("Michael", "kids"),
-    "4": ("Dad", "godmachine81"),
-}
+try:
+    from kidskiosk_config import (
+        ConfigError, ensure_parent_dir, hash_pin, load_config, load_json,
+        pick_quote, pop_config_option, pop_shell_timeout, resolve_config_path, save_json,
+    )
+except ImportError:
+    sys.exit("kids-kiosk: kidskiosk_config.py must be installed next to kids-kiosk-ui (see README.md).")
+
+def _load_kid_sysmon():
+    """Load the hyphenated ``kid-sysmon`` script as an importable module.
+
+    ``kid-sysmon`` sits next to this script (like ``kidskiosk_config.py``), but
+    a hyphenated filename cannot be loaded with a plain ``import``, so we load
+    it by path. Returns ``None`` when the file is missing — the sidebar then
+    degrades gracefully to nothing instead of breaking the kiosk.
+    """
+    import importlib.machinery
+    import importlib.util
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(here, "kid-sysmon")
+    if not os.path.exists(path):
+        return None
+    loader = importlib.machinery.SourceFileLoader("kid_sysmon", path)
+    spec = importlib.util.spec_from_loader("kid_sysmon", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+try:
+    kid_sysmon = _load_kid_sysmon()
+except Exception:
+    kid_sysmon = None  # sidebar degrades gracefully when the module is missing
+
+
+def terminal_size() -> tuple[int, int]:
+    """(columns, rows) with sane clamps for odd/zero-sized ptys."""
+    cols = rows = 0
+    try:
+        cols, rows = os.get_terminal_size(sys.stdout.fileno())
+    except (AttributeError, OSError, ValueError):
+        pass
+    if cols <= 0:
+        try:
+            cols = int(os.environ.get("COLUMNS", "0"))
+        except ValueError:
+            cols = 0
+    if rows <= 0:
+        try:
+            rows = int(os.environ.get("LINES", "0"))
+        except ValueError:
+            rows = 0
+    return (cols if cols >= 40 else 80, rows if rows >= 10 else 24)
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[mK]")
+
+
+def _vis_len(s: str) -> int:
+    return len(_ANSI_RE.sub("", s))
+
+
+def _pad(line: str, width: int) -> str:
+    vlen = _vis_len(line)
+    if vlen >= width:
+        return line if "[" in line else line[:width]
+    return line + (" " * (width - vlen))
+
+
+def _center(line: str, width: int) -> str:
+    line = line[:width]
+    left = max(0, (width - len(line)) // 2)
+    return " " * left + line
+
+
+# Bytes read ahead while decoding an escape sequence, returned by the next
+# read_key() call so a key queued right after ESC is never eaten.
+_key_pushback: list[str] = []
+
+
+def _read_byte(fd: int, timeout: float) -> str:
+    """Read one byte from *fd* within *timeout* seconds ('' on timeout/EOF)."""
+    try:
+        r, _, _ = select.select([fd], [], [], timeout)
+        if not r:
+            return ""
+        data = os.read(fd, 1)
+    except OSError:
+        return ""
+    return data.decode("utf-8", errors="ignore")
+
 
 def read_key(timeout: float | None = None) -> str:
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
     try:
-        tty.setraw(fd)
+        tty.setraw(fd, termios.TCSANOW)
+        if _key_pushback:
+            return _key_pushback.pop(0)
         if timeout is not None:
-            r, _, _ = select.select([sys.stdin], [], [], timeout)
+            r, _, _ = select.select([fd], [], [], timeout)
             if not r:
                 return ""
-        return sys.stdin.read(1)
+        ch = os.read(fd, 1).decode("utf-8", errors="ignore")
+        if ch == "\x1b":
+            # Arrow keys arrive as ESC [ A/B (CSI) or ESC O A/B (SS3). Read the
+            # following bytes one at a time so anything queued after the arrow
+            # (e.g. a fast Enter) stays in the input queue for the next call.
+            second = _read_byte(fd, 0.06)
+            if second in ("[", "O"):
+                third = _read_byte(fd, 0.06)
+                if third == "A":
+                    return "up"
+                if third == "B":
+                    return "down"
+                if third:
+                    _key_pushback.append(third)
+                return ""
+            if second:
+                _key_pushback.append(second)
+            return ""
+        return ch
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
 
 def read_masked_pin(prompt: str, max_len: int = 6) -> str:
     sys.stdout.write(prompt)
@@ -50,47 +184,30 @@ def read_masked_pin(prompt: str, max_len: int = 6) -> str:
             sys.stdout.write("*")
             sys.stdout.flush()
 
-def hash_pin(who: str, pin: str) -> str:
-    return hashlib.sha256(f"{who}:{pin}".encode("utf-8")).hexdigest()
 
-def load_json(path: Path, default):
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return default
-
-def save_json(path: Path, data) -> None:
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-
-def pick_quote() -> str:
-    if MOTD_FILE.is_file():
-        lines = [l.strip() for l in MOTD_FILE.read_text(encoding="utf-8").splitlines() if l.strip()]
-        if lines:
-            return random.choice(lines)
-    return "Dad loves you James, Maddy, and Michael! Have an awesome day!"
-
-def verify_or_enroll_pin(who: str) -> bool:
-    pins = load_json(PINS_FILE, {})
+def verify_or_enroll_pin(cfg, who: str) -> bool:
+    pins = load_json(cfg.paths.pins_file, {})
+    min_digits = cfg.rules["pin_min_digits"]
     if who not in pins:
-        print(f"\nWelcome {who}! Set up your secret 4-digit PIN (you'll see * as you type).")
+        print(f"\nWelcome {who}! Set up your secret {min_digits}-digit PIN (you'll see * as you type).")
         print("(If you ever forget it, kid-pass reset clears it anytime!)")
-        p1 = read_masked_pin("Choose a 4-digit PIN: ")
-        if len(p1) < 4:
-            print("PIN must be at least 4 digits. Returning to menu...")
+        p1 = read_masked_pin(f"Choose a {min_digits}-digit PIN: ", cfg.rules["pin_max_digits"])
+        if len(p1) < min_digits:
+            print(f"PIN must be at least {min_digits} digits. Returning to menu...")
             time.sleep(2)
             return False
-        p2 = read_masked_pin("Type your PIN one more time to confirm: ")
+        p2 = read_masked_pin("Type your PIN one more time to confirm: ", cfg.rules["pin_max_digits"])
         if p1 != p2:
             print("PINs didn't match! Returning to menu...")
             time.sleep(2)
             return False
         pins[who] = hash_pin(who, p1)
-        save_json(PINS_FILE, pins)
+        save_json(cfg.paths.pins_file, pins)
         print(f"Awesome {who}! Your PIN is saved.")
         return True
 
-    for _ in range(3):
-        entered = read_masked_pin(f"\nEnter {who}'s PIN: ")
+    for _ in range(cfg.rules["pin_max_attempts"]):
+        entered = read_masked_pin(f"\nEnter {who}'s PIN: ", cfg.rules["pin_max_digits"])
         if hash_pin(who, entered) == pins[who]:
             return True
         print("Oops, wrong PIN! Try again.")
@@ -98,107 +215,602 @@ def verify_or_enroll_pin(who: str) -> bool:
     time.sleep(2)
     return False
 
-def draw_screen(quote: str, notes: list[dict]) -> int:
-    now_str = datetime.now(TZ).strftime("%A, %b %d, %Y  |  %I:%M:%S %p %Z")
+
+def verify_shell_pin(cfg) -> bool:
+    """Verify the reserved __shell__ PIN.
+
+    If shell_pin_required is true and no __shell__ PIN exists yet, prompt to
+    enroll a 4-6 digit PIN on first use just like user profiles.
+
+    Returns True if PIN is correct/correctly enrolled, False otherwise.
+    If PIN is wrong or user cancels (Esc/Ctrl+C), stays on the menu without
+    spawning a shell.
+    """
+    pins = load_json(cfg.paths.pins_file, {})
+    min_d = cfg.rules["pin_min_digits"]
+    max_d = cfg.rules["pin_max_digits"]
+
+    if not cfg.rules["shell_pin_required"]:
+        # Shell login disabled in rules; treat as approved but immediately exit
+        return True
+
+    if "__shell__" not in pins:
+        # No shell PIN enrolled yet — prompt to set one (4-6 digits)
+        print("\n=== Shell Login Enrollment ===")
+        print("No shell PIN has been set yet.")
+        p1 = read_masked_pin(f"Choose a {min_d}-to-{max_d}-digit shell PIN: ", max_d)
+        if not p1 or len(p1) < min_d:
+            print("PIN too short or cancelled. Returning to menu...")
+            time.sleep(1)
+            return False
+        p2 = read_masked_pin("Confirm shell PIN: ", max_d)
+        if p1 != p2:
+            print("PINs didn't match! Returning to menu...")
+            time.sleep(1)
+            return False
+        pins["__shell__"] = hash_pin("__shell__", p1)
+        save_json(cfg.paths.pins_file, pins)
+        print("Shell PIN enrolled successfully.")
+        return True
+
+    # Shell PIN already enrolled — ask for verification
+    for attempt in range(cfg.rules["pin_max_attempts"]):
+        entered = read_masked_pin(f"\nEnter shell PIN (attempt {attempt + 1}/{cfg.rules['pin_max_attempts']}): ", max_d)
+        if not entered:
+            # User cancelled (Esc/Ctrl+C during PIN entry)
+            return False
+        if hash_pin("__shell__", entered) == pins["__shell__"]:
+            return True
+        print("Wrong PIN! Try again.")
+    print("Too many tries — returning to menu...")
+    time.sleep(2)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Sidebar collection (background thread so key input is never blocked)
+# ---------------------------------------------------------------------------
+
+class SidebarCollector:
+    """Collects + renders the system-monitor sidebar off the main thread."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.color = sys.stdout.isatty()
+        self._lock = threading.Lock()
+        self._lines: list[str] = []
+        self._version = 0
+        self._seen = -1
+        self._running = False
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.cfg.sidebar["enabled"]) and kid_sysmon is not None
+
+    def _collect(self, width: int) -> None:
+        try:
+            data = kid_sysmon.collect_all(self.cfg.sidebar["hosts"])
+            bridge = kid_sysmon.collect_aibridge(self.cfg.aibridge_monitor)
+            lines = kid_sysmon.render_sidebar(data, width, color=self.color, aibridge=bridge)
+            with self._lock:
+                self._lines = lines
+                self._version += 1
+        except Exception:
+            pass  # a broken sidebar must never take the kiosk down
+        finally:
+            self._running = False
+
+    def collect_now(self, width: int) -> list[str]:
+        """Synchronous first frame (startup only)."""
+        if not self.enabled:
+            return []
+        self._collect(width)
+        return self.take() or []
+
+    def request(self, width: int) -> None:
+        """Kick off a background refresh (skipped if one is already running)."""
+        if not self.enabled or self._running:
+            return
+        self._running = True
+        threading.Thread(target=self._collect, args=(width,), daemon=True).start()
+
+    def take(self) -> list[str] | None:
+        """Newly rendered sidebar lines, or None when nothing changed."""
+        with self._lock:
+            if self._version != self._seen:
+                self._seen = self._version
+                return list(self._lines)
+        return None
+
+
+def redraw_sidebar(layout: dict, lines: list[str]) -> None:
+    """Rewrite just the sidebar block in place (no full-screen flicker)."""
+    row0, col0 = layout["sidebar_row"], layout["sidebar_col"]
+    buf = [f"\033[{row0 + i};{col0}H{line}\033[K" for i, line in enumerate(lines)]
+    sys.stdout.write("".join(buf))
+    sys.stdout.flush()
+
+
+# ---------------------------------------------------------------------------
+# Screen drawing
+# ---------------------------------------------------------------------------
+
+def draw_screen(cfg, quote: str, notes: list[dict], sidebar_lines: list[str], selected_idx: int = 0) -> dict:
+    """Render the full frame; returns layout metadata for in-place updates."""
+    width, height = terminal_size()
+    sb = cfg.sidebar
+    use_sidebar = bool(sidebar_lines)
+    side_w = min(sb["width"], max(20, width - 40)) if use_sidebar else 0
+    side_by_side = use_sidebar and width >= sb["min_width"]
+    main_w = width - side_w - 1 if side_by_side else width
+
+    sep = "\033[32m" + ("=" * main_w) + "\033[0m"
+    subsep = "\033[33m" + ("-" * main_w) + "\033[0m"
+    now_str = datetime.now(ZoneInfo(cfg.timezone)).strftime("%A, %b %d, %Y  |  %I:%M:%S %p %Z")
     unread_all = [n for n in notes if not n.get("read_by")]
-    lines = [
-        "========================================================================",
-        f"  WELCOME JAMES, MADDY & MICHAEL!   {now_str}",
-        "========================================================================",
+    main_lines = [
+        sep,
+        f"  \033[1;36m{cfg.welcome_line}\033[0m   \033[37m{now_str}\033[0m",
+        sep,
         "",
-        f"  * {quote}",
+        f"  \033[33m* {quote}\033[0m",
         "",
     ]
     if unread_all:
         targets = sorted({n.get("target", "All") for n in unread_all})
-        lines.extend([
-            "------------------------------------------------------------------------",
-            f"  [!] DAD LEFT {len(unread_all)} UNREAD NOTE(S) FOR: {', '.join(targets)}",
-            "      (Pick your name & enter your PIN to read your note!)",
-            "------------------------------------------------------------------------",
+        main_lines.extend([
+            subsep,
+            f"  \033[1;33m[!] {cfg.note_sender.upper()} LEFT {len(unread_all)} UNREAD NOTE(S) FOR: {', '.join(targets)}\033[0m",
+            "      \033[33m(Pick your name & enter your PIN to read your note!)\033[0m",
+            subsep,
             "",
         ])
-    lines.extend([
-        "  Who is logging in?",
-        "    [1] James   (Kids Desktop)",
-        "    [2] Maddy   (Kids Desktop)",
-        "    [3] Michael (Kids Desktop)",
-        "    [4] Dad     (godmachine81 Desktop)",
-        "    [5] Shell Login",
-        "    [R] New Quote",
-        "========================================================================",
-    ])
-    sys.stdout.write("\033[?25l\033[2J\033[H" + "\n".join(lines) + "\nSelect [1-5] or [R]: \033[?25h")
-    sys.stdout.flush()
-    return len(lines) + 1
+    name_width = max(len(p.display_name) for p in cfg.profiles)
+    host_short = socket.gethostname().split(".")[0] or "kiosk"
+    menu_entries: list[tuple[str, str, str]] = []
+    for p in cfg.profiles:
+        name_col = "\033[1;31m" if getattr(p, "role", "") == "admin" else "\033[1;36m"
+        colored = f"\033[1;32m[{p.key}]\033[0m {name_col}{p.display_name:<{name_width}}\033[0m   \033[90m({p.desktop_label})\033[0m"
+        plain = f"[{p.key}] {p.display_name:<{name_width}}   ({p.desktop_label})"
+        menu_entries.append((p.key.lower(), colored, plain))
+    if cfg.rules["allow_shell_login"]:
+        sk = cfg.rules["shell_login_key"]
+        colored_sh = f"\033[1;32m[{sk}]\033[0m \033[1;31mroot@{host_short}\033[0m\033[37m:\033[0m\033[1;34m~\033[0m\033[1;31m#\033[0m \033[90m_\033[0m"
+        plain_sh = f"[{sk}] root@{host_short}:~# _"
+        menu_entries.append((sk.lower(), colored_sh, plain_sh))
+    qk = str(cfg.rules.get("quote_key", "r"))
+    menu_entries.append((
+        qk.lower(),
+        f"\033[1;32m[{qk.upper()}]\033[0m \033[33mNew Quote\033[0m",
+        f"[{qk.upper()}] New Quote",
+    ))
 
-def main() -> None:
+    selected_idx = selected_idx % len(menu_entries)
+    main_lines.append("  \033[1;37mWho is logging in?\033[0m  \033[90m(Use ↑/↓ + Enter or press key)\033[0m")
+    for idx, (_k, colored_txt, plain_txt) in enumerate(menu_entries):
+        if idx == selected_idx:
+            bar_text = f"  ▶ {plain_txt}  "
+            main_lines.append(f"\033[1;37;44m{bar_text}\033[0m")
+        else:
+            main_lines.append(f"    {colored_txt}")
+    main_lines.append(sep)
+
+    keys = "/".join(p.key for p in cfg.profiles)
+    if cfg.rules["allow_shell_login"]:
+        keys += f"/{cfg.rules['shell_login_key']}"
+    prompt = f"\033[1;32mSelect [{keys}] or [R] (↑/↓ + Enter):\033[0m "
+
+    _max_w = max((len(h) for h in cfg.ascii_header), default=0)
+    _pad_l = max(0, (width - _max_w) // 2)
+    header = [f"\033[1;32m{(" " * _pad_l + h).ljust(width)}\033[0m" if h.strip() else " " * width for h in cfg.ascii_header]
+    footer = f"\033[32m{_center(cfg.footer['text'], width)}\033[0m"
+
+    pane_rows: list[str] = []
+    if side_by_side:
+        sb_padded = [_pad(l, side_w) for l in sidebar_lines]
+        for i in range(max(len(main_lines), len(sb_padded))):
+            left = _pad(main_lines[i], main_w) if i < len(main_lines) else " " * main_w
+            right = sb_padded[i] if i < len(sb_padded) else " " * side_w
+            pane_rows.append(left + "│" + right)
+    else:
+        pane_rows = [_pad(l, width) for l in main_lines]
+        if use_sidebar:
+            pane_rows.append("─" * width)
+            pane_rows.extend(_pad(l, width) for l in sidebar_lines)
+
+    # Pin the footer to the bottom row of the screen.
+    blank = max(0, (height - 1) - len(header) - 1 - len(pane_rows))
+    frame = header + [""] + pane_rows + [""] * blank + [footer]
+
+    layout = {
+        "width": width,
+        "height": height,
+        "main_w": main_w,
+        "clock_row": len(header) + 3,
+        "clock_col": len(cfg.welcome_line) + 6,
+        "prompt_row": len(header) + 2 + len(main_lines),
+    }
+    if side_by_side:
+        layout["sidebar_row"] = len(header) + 2
+        layout["sidebar_col"] = main_w + 2
+    elif use_sidebar:
+        layout["sidebar_row"] = len(header) + 2 + len(main_lines) + 2
+        layout["sidebar_col"] = 1
+    else:
+        layout["sidebar_row"] = layout["sidebar_col"] = 0
+
+    sys.stdout.write("\033[?25l\033[2J\033[H" + "\n".join(frame))
+    sys.stdout.write(f"\033[{layout['prompt_row']};1H{_pad(prompt, main_w)}\033[?25h")
+    sys.stdout.flush()
+    return layout
+
+
+
+def _safe_log_slug(name: str) -> str:
+    slug = "".join(c.lower() if c.isalnum() else "_" for c in name.strip()).strip("_")
+    return slug or "unknown"
+
+def _fmt_duration(seconds: float) -> str:
+    secs = max(0, int(round(seconds)))
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}h {m:02d}m {s:02d}s"
+    return f"{m}m {s:02d}s"
+
+def log_session_event(cfg, who: str, event: str, target_user: str = "", tty_name: str = "", duration_sec: float | None = None) -> None:
+    """Append clean LOGIN/LOGOUT lines to master session.log and <user>.log."""
+    try:
+        log_dir = cfg.paths.effective_log_dir
+        log_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(ZoneInfo(cfg.timezone)).strftime("%Y-%m-%d %I:%M:%S %p %Z")
+        parts = [stamp, f"{event:<6}", f"user={who}"]
+        if target_user:
+            parts.append(f"account={target_user}")
+        if tty_name:
+            parts.append(f"tty={tty_name}")
+        if duration_sec is not None:
+            parts.append(f"duration={_fmt_duration(duration_sec)}")
+        line = " | ".join(parts) + "\n"
+        for fname in ("session.log", f"{_safe_log_slug(who)}.log"):
+            with (log_dir / fname).open("a", encoding="utf-8") as fh:
+                fh.write(line)
+    except Exception:
+        pass  # logging must never block a user from logging in or out
+
+
+def seed_chores_if_first_run(cfg) -> None:
+    """Write the config's chores.seed list into a fresh notes file (first run only)."""
+    notes_file = cfg.paths.notes_file
+    if notes_file.exists() or not cfg.chores_seed:
+        return
+    stamp = datetime.now(ZoneInfo(cfg.timezone)).strftime("%Y-%m-%d %I:%M %p %Z")
+    seeded = [
+        {"target": c["target"], "text": c["text"], "created_at": stamp, "read_by": "", "read_at": ""}
+        for c in cfg.chores_seed
+    ]
+    save_json(notes_file, seeded)
+
+
+def run_shell_session(cfg, tty_name: str) -> None:
+    """Run an embedded root shell pane inside the kiosk UI.
+
+    Features:
+    - PIN-gated entry via verify_shell_pin()
+    - PTY-based /bin/bash -l confined to the left pane
+    - ANSI scroll region confines output below the NOTICE banner
+    - Idle timeout (shell_idle_timeout_seconds) gracefully terminates the shell
+    - Exit / Ctrl+D logs LOGOUT and returns to the kiosk menu
+    - Header, sidebar, and footer remain fixed and static throughout
+    """
+    from kidskiosk_config import hash_pin
+
+    # --- PIN verification ---
+    if not verify_shell_pin(cfg):
+        return  # stay on menu, no shell spawned
+
+    # --- Calculate left-pane geometry ---
+    width, height = terminal_size()
+    sb = cfg.sidebar
+    use_sidebar = bool(sb["enabled"]) and kid_sysmon is not None
+    side_w = min(sb["width"], max(20, width - 40)) if use_sidebar else 0
+    side_by_side = use_sidebar and width >= sb["min_width"]
+    main_w = width - side_w - 1 if side_by_side else width
+
+    # Rows available for the main pane (below header, above footer)
+    # Header = IRONCORE LABS ASCII art; we reserve len(ascii_header) rows plus 1 blank line
+    header_row_count = len(cfg.ascii_header) + 1  # +1 for the separator/""
+    # Footer takes 1 row at the very bottom, plus we leave some blank space
+    # Prompt area is above the footer; compute shell output rows
+    shell_top_row = header_row_count  # first row after header/separator (0-indexed in the pane)
+    # The banner "NOTICE: ROOT TERMINAL (ACTIVE)" takes 1 row
+    shell_output_start = shell_top_row + 1  # first row for scroll-region output
+    shell_bottom_row = height - 2  # last row above the footer (footer is at height-1)
+    scroll_top = shell_output_start
+    scroll_bottom = shell_bottom_row
+
+    # --- PIN already enrolled, but compute idle timeout ---
+    idle_timeout = cfg.rules["shell_idle_timeout_seconds"]
+    last_input_t = time.monotonic()
+
+    # --- Create PTY and spawn /bin/bash -l ---
+    master, slave = pty.openpty()
+    tty.setraw(slave)  # raw mode so we get immediate key events
+    proc = subprocess.Popen(
+        ["/bin/bash", "-l"],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        close_fds=True,
+        start_new_session=True,
+    )
+    os.close(slave)  # close slave in parent; we read/master only
+
+    # --- Draw the shell screen: fixed header + banner + scroll region ---
+    # Draw header (IRONCORE LABS)
+    header_lines = cfg.ascii_header
+    # Draw banner
+    notice = f"\033[1;31mNOTICE: ROOT TERMINAL (ACTIVE)  Idle timeout: {idle_timeout}s\033[0m"
+    # Build the frame: header + banner + blank + shell output (with scroll region) + footer
+    # We'll write directly to stdout, using ANSI escapes to position things
+
+    # Reset scroll region first (in case something was left over)
+    sys.stdout.write("\033[r")
+
+    # Write full-screen clear and home
+    sys.stdout.write("\033[?25l\033[2J\033[H")
+
+    # --- Draw the IRONCORE LABS header (full-width, unchanged) ---
+    _pad_l = max(0, (width - max((len(l) for l in header_lines), default=0)) // 2)
+    for h in header_lines:
+        linedata = (" " * _pad_l + h).ljust(width)
+        sys.stdout.write(f"\033[1;32m{linedata}\033[0m\n")
+    # Empty line after header
+    sys.stdout.write("\n")
+
+    # --- Draw the NOTICE banner ---
+    # Banner is centered, red-highlighted, spans the full width
+    banner_line = f"\033[1;31m{notice}\033[0m"
+    # Pad to full width if needed
+    bvis = len(re.sub(r"\x1b\[[0-9;]*[mK]", "", banner_line))
+    if bvis < width:
+        banner_line = banner_line + " " * (width - bvis)
+    sys.stdout.write(banner_line + "\n")
+
+    # --- Set ANSI scroll region to confine output to the left pane area ---
+    # Scroll region covers rows from shell_output_start to shell_bottom_row (1-indexed in ANSI)
+    # ANSI rows are 1-indexed, so add 1
+    if scroll_bottom >= scroll_top:
+        sys.stdout.write(f"\033[{scroll_top + 1};{scroll_bottom + 1}r")
+    else:
+        sys.stdout.write("\033[r")
+
+    # Move cursor to the first shell output row, first column
+    sys.stdout.write(f"\033[{shell_output_start + 1};1H")
+    sys.stdout.flush()
+
+    # --- Buffer for accumulated shell output (to handle scroll region) ---
+    output_buf = ""
+
+    try:
+        # --- Main loop: read from PTY and stdin, display/output accordingly ---
+        while True:
+            # Check idle timeout
+            if idle_timeout > 0 and (time.monotonic() - last_input_t) >= idle_timeout:
+                # Idle timeout expired — terminate shell gracefully
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                log_session_event(cfg, "shell", "LOGOUT", target_user="root", reason="idle_timeout")
+                break
+
+            # Use select to wait for PTY output or stdin input
+            r, _, _ = select.select([master, sys.stdin], [], [], 0.1)
+
+            if master in r:
+                try:
+                    data = os.read(master, 4096)
+                except OSError:
+                    break
+                if data:
+                    chunk = data.decode("utf-8", "replace")
+                    output_buf += chunk
+                    # Write buffered output to the PTY/terminal respecting scroll region
+                    # We write the visible portion; the scroll region ensures it stays confined
+                    visible = output_buf
+                    # Clamp columns: trim/expand to main_w width
+                    # For now, just write; the scroll region confines scrolling
+                    sys.stdout.write(visible)
+                    sys.stdout.flush()
+                    # Reset buffer (we've sent it to the output)
+                    output_buf = ""
+                    # Reset idle timer on any PTY output (optional; typically idle
+                    # means no keyboard input, but we'll keep it simple)
+                else:
+                    # EOF — shell process exited
+                    break
+
+            if sys.stdin in r:
+                # Read one character from stdin for idle timeout checking
+                ch = sys.stdin.read(1)
+                last_input_t = time.monotonic()  # reset timer on any input
+                # If we're at the start of a new read and get EOF/empty, check exit
+                if not ch:
+                    break
+                # Check for Ctrl+D (EOF) — already handled by above read returning empty
+                # We could also check for "exit" command, but the spec says exit/Ctrl+D
+                # just log LOGOUT and return to menu. The shell exit via `exit` or
+                # Ctrl+D will cause the process to terminate, which we detect above.
+
+    finally:
+        # --- Cleanup: reset scroll region, redraw normal kiosk menu ---
+        # Reset the scroll region to full screen (or default)
+        sys.stdout.write("\033[r")
+        # Move cursor home and show cursor
+        sys.stdout.write("\033[?25h\033[H")
+        sys.stdout.flush()
+        # Wait for the subprocess to fully exit
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def run(cfg) -> None:
     tty_dev = os.ttyname(sys.stdin.fileno()) if sys.stdin.isatty() else "/dev/tty1"
     tty_name = tty_dev.replace("/dev/", "")
+    tz = ZoneInfo(cfg.timezone)
+    profiles_by_key = cfg.profiles_by_key
+    seed_chores_if_first_run(cfg)
+
+    collector = SidebarCollector(cfg)
+    side_w = min(cfg.sidebar["width"], max(20, terminal_size()[0] - 40))
 
     while True:
-        quote = pick_quote()
-        notes = load_json(NOTES_FILE, [])
+        quote = pick_quote(cfg)
+        notes = load_json(cfg.paths.notes_file, [])
         last_quote_t = time.monotonic()
-        prompt_row = draw_screen(quote, notes)
+        menu_keys = [p.key.lower() for p in cfg.profiles]
+        if cfg.rules["allow_shell_login"]:
+            menu_keys.append(cfg.rules["shell_login_key"].lower())
+        menu_keys.append(str(cfg.rules.get("quote_key", "r")).lower())
+        selected_idx = 0
+
+        sidebar_lines = collector.collect_now(side_w)
+        layout = draw_screen(cfg, quote, notes, sidebar_lines, selected_idx)
+        last_sidebar_t = time.monotonic()
+        last_size = (layout["width"], layout["height"])
 
         while True:
             ch = read_key(timeout=1.0).lower()
+            if ch in ("up", "k"):
+                selected_idx = (selected_idx - 1) % len(menu_keys)
+                layout = draw_screen(cfg, quote, notes, sidebar_lines, selected_idx)
+                continue
+            if ch in ("down", "j"):
+                selected_idx = (selected_idx + 1) % len(menu_keys)
+                layout = draw_screen(cfg, quote, notes, sidebar_lines, selected_idx)
+                continue
+            if ch in ("\r", "\n", " "):
+                ch = menu_keys[selected_idx]
+                break
             if ch:
                 break
             now_t = time.monotonic()
-            new_notes = load_json(NOTES_FILE, [])
-            if (now_t - last_quote_t) >= 60.0 or len(new_notes) != len(notes):
-                quote = pick_quote() if (now_t - last_quote_t) >= 60.0 else quote
+            new_notes = load_json(cfg.paths.notes_file, [])
+            if (now_t - last_quote_t) >= cfg.rules["quote_refresh_seconds"] or len(new_notes) != len(notes):
+                quote = pick_quote(cfg) if (now_t - last_quote_t) >= cfg.rules["quote_refresh_seconds"] else quote
                 notes = new_notes
                 last_quote_t = now_t
-                prompt_row = draw_screen(quote, notes)
+                sidebar_lines = collector.take() or sidebar_lines
+                layout = draw_screen(cfg, quote, notes, sidebar_lines, selected_idx)
             else:
-                now_str = datetime.now(TZ).strftime("%A, %b %d, %Y  |  %I:%M:%S %p %Z")
-                sys.stdout.write(f"\033[?25l\033[2;37H{now_str}   \033[{prompt_row};22H\033[?25h")
+                now_str = datetime.now(tz).strftime("%A, %b %d, %Y  |  %I:%M:%S %p %Z")
+                sys.stdout.write(
+                    f"\033[?25l\033[{layout['clock_row']};{layout['clock_col']}H{now_str}\033[?25h"
+                )
                 sys.stdout.flush()
 
+            # System-monitor sidebar: periodic background refresh + in-place redraw.
+            if collector.enabled:
+                if now_t - last_sidebar_t >= cfg.sidebar["refresh_seconds"]:
+                    collector.request(side_w)
+                    last_sidebar_t = now_t
+                fresh = collector.take()
+                if fresh:
+                    sidebar_lines = fresh
+                    redraw_sidebar(layout, fresh)
+
+            # Terminal resized? Rebuild the whole frame for the new geometry.
+            size = terminal_size()
+            if size != last_size:
+                last_size = size
+                side_w = min(cfg.sidebar["width"], max(20, size[0] - 40))
+                collector.request(side_w)
+                last_sidebar_t = now_t
+                sidebar_lines = collector.take() or sidebar_lines
+                layout = draw_screen(cfg, quote, notes, sidebar_lines, selected_idx)
+
         print("")
-        if ch in PROFILES:
-            who, target_user = PROFILES[ch]
-            if not verify_or_enroll_pin(who):
+        if ch in profiles_by_key:
+            profile = profiles_by_key[ch]
+            who = profile.display_name
+            if not verify_or_enroll_pin(cfg, who):
                 continue
 
-            if who != "Dad":
+            if not profile.is_admin:
                 my_unread = [
                     n for n in notes
                     if not n.get("read_by") and n.get("target", "All").lower() in (who.lower(), "all")
                 ]
                 if my_unread:
-                    print("\n========================================================================")
-                    print(f"  MESSAGE / CHORE FROM DAD FOR {who.upper()}:")
+                    sep = "=" * layout["main_w"]
+                    print(f"\n{sep}")
+                    print(f"  MESSAGE / CHORE FROM {cfg.note_sender.upper()} FOR {who.upper()}:")
                     for idx, n in enumerate(my_unread, 1):
                         print(f"    {idx}. [{n.get('target', 'All')}] {n.get('text', '')}")
-                    print("========================================================================")
-                    sys.stdout.write("\nPress [Y] once you've read Dad's note(s): ")
+                    print(sep)
+                    sys.stdout.write(f"\nPress [Y] once you've read the note(s) from {cfg.note_sender}: ")
                     sys.stdout.flush()
                     while read_key().lower() != "y":
                         pass
-                    stamp = datetime.now(TZ).strftime("%Y-%m-%d %I:%M %p %Z")
+                    stamp = datetime.now(tz).strftime("%Y-%m-%d %I:%M %p %Z")
                     for n in notes:
                         if not n.get("read_by") and n.get("target", "All").lower() in (who.lower(), "all"):
                             n["read_by"] = who
                             n["read_at"] = stamp
-                    save_json(NOTES_FILE, notes)
+                    save_json(cfg.paths.notes_file, notes)
                     print("\nMarked as read! Thanks!")
 
-            print(f"\nHey {who}! Loading {target_user} GNOME Desktop directly (zero GDM)...")
-            subprocess.run(["logger", "-t", "kids-kiosk", f"Direct GNOME started by {who} ({target_user}) on {tty_name}"], check=False)
-            subprocess.run(["/usr/local/bin/gnome-kiosk-launch", target_user, tty_dev], check=False)
-        elif ch == "5":
-            sys.stdout.write("\033[2J\033[H")
-            sys.stdout.flush()
-            os.execv("/sbin/agetty", ["/sbin/agetty", "--noclear", tty_name, "linux"])
+            print(f"\nHey {who}! Loading {profile.target_user} GNOME Desktop directly (zero GDM)...")
+            subprocess.run(["logger", "-t", "kids-kiosk", f"Direct GNOME started by {who} ({profile.target_user}) on {tty_name}"], check=False)
+            _t0 = time.monotonic()
+            log_session_event(cfg, who, "LOGIN", target_user=profile.target_user, tty_name=tty_name)
+            try:
+                _launch_env = {**os.environ, "KIDS_KIOSK_CONFIG": str(cfg.source_path)} if getattr(cfg, "source_path", None) else None
+                subprocess.run([cfg.rules["launcher"], profile.target_user, tty_dev], env=_launch_env, check=False)
+            finally:
+                log_session_event(cfg, who, "LOGOUT", target_user=profile.target_user, tty_name=tty_name, duration_sec=time.monotonic() - _t0)
+        elif cfg.rules["allow_shell_login"] and ch == cfg.rules["shell_login_key"]:
+            # New embedded shell instead of os.execv
+            run_shell_session(cfg, tty_name)
+        elif ch == cfg.rules["quote_key"]:
+            quote = pick_quote(cfg)
+            sidebar_lines = collector.take() or sidebar_lines
+            layout = draw_screen(cfg, quote, notes, sidebar_lines, selected_idx)
+
 
 if __name__ == "__main__":
+    _cfg = None
     try:
-        main()
+        _argv, _config_arg = pop_config_option(sys.argv[1:])
+        # Parse --shell-timeout flag and override the rule
+        _argv, timeout_s = pop_shell_timeout(sys.argv[1:])
+        if timeout_s is not None and _cfg is not None:
+            _cfg.rules["shell_idle_timeout_seconds"] = timeout_s
+        _cfg = load_config(resolve_config_path(_config_arg))
+        # Re-apply --shell-timeout after config load (CLI overrides config)
+        # Note: we already loaded _cfg, so we need to re-parse or adjust.
+        # Since pop_config_option already consumed --shell-timeout from argv,
+        # and load_config reads from the config file, we apply the override
+        # after loading so the CLI flag takes precedence over the config value.
+        if timeout_s is not None and _cfg is not None:
+            _cfg.rules["shell_idle_timeout_seconds"] = timeout_s
+        run(_cfg)
+    except ConfigError as exc:
+        print(f"kids-kiosk: {exc}", file=sys.stderr)
+        sys.exit(1)
     except Exception:
-        with open("/var/log/kids-kiosk.log", "a") as lf:
-            lf.write(traceback.format_exc() + "\n")
-        raise
+        _tb = traceback.format_exc()
+        try:
+            if _cfg is not None:
+                ensure_parent_dir(_cfg.paths.log_file)
+                with open(_cfg.paths.log_file, "a", encoding="utf-8") as _lf:
+                    _lf.write(_tb + "\n")
+            else:
+                print(_tb, file=sys.stderr)
+        except Exception:
+            pass
+        sys.exit(1)

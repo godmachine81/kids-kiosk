@@ -1,47 +1,95 @@
 #!/usr/bin/env bash
 set -e
-TARGET_USER="$1"
-case "$TARGET_USER" in
-  kids|godmachine81) ;;
-  *) echo "[$(date -Is)] Invalid user: $TARGET_USER" >> /var/log/kids-kiosk.log; exit 1 ;;
-esac
 
-# Check if TARGET_USER already has a live Wayland/X11 graphical session
+CHECK_ONLY=0
+CONFIG_PATH="${KIDS_KIOSK_CONFIG:-}"
+ARGS=()
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --check) CHECK_ONLY=1; shift ;;
+    --config) CONFIG_PATH="${2:?}"; shift 2 ;;
+    --config=*) CONFIG_PATH="${1#*=}"; shift ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+
+TARGET_USER="${ARGS[0]:-}"
+[ -n "$TARGET_USER" ] || { echo "Usage: gnome-kiosk-launch [--config PATH] [--check] <user>" >&2; exit 1; }
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PYTHONPATH="${SCRIPT_DIR}:/usr/local/bin:${PYTHONPATH:-}"
+
+LOG_FILE=$(python3 - "$CONFIG_PATH" "$TARGET_USER" << 'PY'
+import sys
+import kidskiosk_config as kc
+
+cfg_arg = sys.argv[1] or None
+target = sys.argv[2]
+try:
+    cfg = kc.load_config(cfg_arg) if hasattr(kc, "load_config") else kc.Config.load(cfg_arg)
+except Exception as exc:
+    msg = str(exc)
+    prefix = "config file not found: " if ("not found" in msg.lower() or "no such file" in msg.lower()) else ""
+    print(f"Error: {prefix}{msg}", file=sys.stderr)
+    sys.exit(1)
+
+allowed = set()
+for p in getattr(cfg, "profiles", []):
+    tu = getattr(p, "target_user", None) if not isinstance(p, dict) else p.get("target_user")
+    if tu:
+        allowed.add(tu)
+
+if target not in allowed:
+    print(f"Error: target user '{target}' is not allowed by the config.", file=sys.stderr)
+    sys.exit(1)
+
+log_path = getattr(cfg, "log_path", None)
+if not log_path and hasattr(cfg, "paths"):
+    paths = cfg.paths
+    log_path = getattr(paths, "log_path", None) if not isinstance(paths, dict) else paths.get("log_path")
+print(str(log_path or "/var/log/kids-kiosk.log"))
+PY
+)
+[ -n "$LOG_FILE" ] || exit 1
+
+if [ "$CHECK_ONLY" -eq 1 ]; then
+  echo "OK: '${TARGET_USER}' is allowed"
+  exit 0
+fi
+
+log_msg() {
+  mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+  echo "[$(date -Is)] $1" >> "$LOG_FILE" 2>/dev/null || true
+}
+
 existing_sid=""
 existing_vt=""
 while read -r sid; do
   [ -z "$sid" ] && continue
-  info=$(loginctl show-session "$sid" -p Name -p Type -p VTNr -p State 2>/dev/null | tr '
-' ' ')
+  info=$(loginctl show-session "$sid" -p Name -p Type -p VTNr 2>/dev/null | tr '\n' ' ')
   case "$info" in
     *"Name=$TARGET_USER"*)
       case "$info" in
         *"Type=wayland"*|*"Type=x11"*)
           existing_sid="$sid"
           existing_vt=$(echo "$info" | grep -oE 'VTNr=[0-9]+' | cut -d= -f2)
-          break
-          ;;
-      esac
-      ;;
+          break ;;
+      esac ;;
   esac
 done < <(loginctl list-sessions --no-legend | awk '{print $1}')
 
 if [ -n "$existing_sid" ] && [ -n "$existing_vt" ] && [ "$existing_vt" != "0" ]; then
-  echo "[$(date -Is)] Resuming existing session $existing_sid for $TARGET_USER on VT $existing_vt" >> /var/log/kids-kiosk.log
+  log_msg "Resuming existing session $existing_sid for $TARGET_USER on VT $existing_vt"
   loginctl unlock-session "$existing_sid" 2>/dev/null || true
   chvt "$existing_vt"
   exit 0
 fi
 
-echo "[$(date -Is)] Starting new direct GDM autologin session for $TARGET_USER" >> /var/log/kids-kiosk.log
-printf "[daemon]
-AutomaticLoginEnable=True
-AutomaticLogin=%s
-DefaultSession=gnome.desktop
-" "$TARGET_USER" > /etc/gdm/custom.conf
+log_msg "Starting new direct GDM autologin session for $TARGET_USER"
+printf "[daemon]\nAutomaticLoginEnable=True\nAutomaticLogin=%s\nDefaultSession=gnome.desktop\n" "$TARGET_USER" > /etc/gdm/custom.conf
 
 if systemctl is-active --quiet gdm.service; then
-  # Trigger GDM transient display for second user while first user stays alive on their VT
   gdbus call --system --dest org.gnome.DisplayManager --object-path /org/gnome/DisplayManager/LocalDisplayFactory --method org.gnome.DisplayManager.LocalDisplayFactory.CreateTransientDisplay >/dev/null 2>&1 || systemctl restart gdm.service
 else
   systemctl start gdm.service

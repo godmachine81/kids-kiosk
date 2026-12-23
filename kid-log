@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""kid-log — view per-user and master session login/logout logs."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from kidskiosk_config import load_config, pop_config_option, resolve_config_path, ConfigError
+
+def main(argv: list[str]) -> int:
+    argv, cfg_arg = pop_config_option(argv)
+    try:
+        cfg = load_config(resolve_config_path(cfg_arg))
+    except ConfigError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+
+    log_dir: Path = cfg.paths.effective_log_dir
+    who = argv[0].strip() if argv else ""
+    slug = "".join(c.lower() if c.isalnum() else "_" for c in who.strip()).strip("_")
+    target = log_dir / (f"{slug}.log" if slug else "session.log")
+
+    if not target.exists():
+        print(f"No session logs recorded yet at {target}")
+        return 0
+
+    lines = target.read_text(encoding="utf-8").splitlines()
+    for line in lines[-40:]:
+        print(line)
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

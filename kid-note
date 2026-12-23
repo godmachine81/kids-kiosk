@@ -1,51 +1,71 @@
 #!/usr/bin/env python3
-import json, sys
+import sys
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-NOTES_FILE = Path("/var/lib/kids-kiosk/notes.json")
-TZ = ZoneInfo("America/Chicago")
+SCRIPT_DIR = Path(__file__).resolve().parent
+for p in (str(SCRIPT_DIR), "/usr/local/bin"):
+    if p not in sys.path:
+        sys.path.insert(0, p)
 
-def load() -> list[dict]:
+import kidskiosk_config as kc
+
+def main() -> None:
     try:
-        return json.loads(NOTES_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return []
+        args, cfg_arg = kc.pop_config_option(sys.argv[1:])
+        cfg = kc.load_config(kc.resolve_config_path(cfg_arg))
+    except kc.ConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
-def save(notes: list[dict]) -> None:
-    NOTES_FILE.write_text(json.dumps(notes, indent=2) + "\n", encoding="utf-8")
+    notes_path = cfg.paths.notes_file
+    names_map = {"all": "All"}
+    for p in cfg.profiles:
+        names_map[p.display_name.lower()] = p.display_name
+    tz = ZoneInfo(cfg.timezone)
 
-cmd = sys.argv[1] if len(sys.argv) > 1 else "list"
-notes = load()
+    cmd = args[0] if args else "list"
+    notes = kc.load_json(notes_path, [])
+    if not isinstance(notes, list):
+        notes = []
 
-if cmd == "add" and len(sys.argv) > 2:
-    target = "All"
-    args = sys.argv[2:]
-    if args[0].lower() in ("james", "maddy", "michael", "all") and len(args) > 1:
-        target = args[0].capitalize()
-        args = args[1:]
-    text = " ".join(args).strip()
-    notes.append({"target": target, "text": text, "created_at": datetime.now(TZ).strftime("%Y-%m-%d %I:%M %p %Z"), "read_by": "", "read_at": ""})
-    save(notes)
-    print(f"[ADDED] For {target}: {text}")
-elif cmd == "del" and len(sys.argv) > 2 and sys.argv[2].isdigit():
-    idx = int(sys.argv[2]) - 1
-    if 0 <= idx < len(notes):
-        removed = notes.pop(idx)
-        save(notes)
-        print(f"[DELETED] #{idx+1}: {removed.get('text','')}")
-elif cmd == "clear":
-    if len(sys.argv) > 2 and sys.argv[2] == "read":
-        notes = [n for n in notes if not n.get("read_by")]
-        save(notes)
-        print("[CLEARED] Removed all read notes.")
+    if cmd == "add" and len(args) > 1:
+        target = cfg.chores_default_target or "All"
+        rest = args[1:]
+        if rest[0].lower() in names_map and len(rest) > 1:
+            target = names_map[rest[0].lower()]
+            rest = rest[1:]
+        text = " ".join(rest).strip()
+        notes.append({
+            "target": target,
+            "text": text,
+            "created_at": datetime.now(tz).strftime("%Y-%m-%d %I:%M %p %Z"),
+            "read_by": "",
+            "read_at": "",
+        })
+        kc.save_json(notes_path, notes)
+        print(f"[ADDED] For {target}: {text}")
+    elif cmd == "del" and len(args) > 1 and args[1].isdigit():
+        idx = int(args[1]) - 1
+        if 0 <= idx < len(notes):
+            removed = notes.pop(idx)
+            kc.save_json(notes_path, notes)
+            print(f"[DELETED] #{idx + 1}: {removed.get('text', '')}")
+    elif cmd == "clear":
+        if len(args) > 1 and args[1] == "read":
+            notes = [n for n in notes if not n.get("read_by")]
+            kc.save_json(notes_path, notes)
+            print("[CLEARED] Removed all read notes.")
+        else:
+            kc.save_json(notes_path, [])
+            print("[CLEARED] All notes cleared.")
     else:
-        save([])
-        print("[CLEARED] All notes cleared.")
-else:
-    if not notes:
-        print("No active notes/chores.")
-    for i, n in enumerate(notes, 1):
-        st = f"READ by {n['read_by']} @ {n['read_at']}" if n.get("read_by") else "UNREAD"
-        print(f"{i}. [{n.get('target','All')}] {n.get('text','')}  -->  ({st})")
+        if not notes:
+            print("No active notes/chores.")
+        for i, n in enumerate(notes, 1):
+            st = f"READ by {n['read_by']} @ {n['read_at']}" if n.get("read_by") else "UNREAD"
+            print(f"{i}. [{n.get('target', 'All')}] {n.get('text', '')}  -->  ({st})")
+
+if __name__ == "__main__":
+    main()

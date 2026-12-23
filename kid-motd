@@ -1,31 +1,51 @@
 #!/usr/bin/env python3
-import random, sys
+import random
+import sys
 from pathlib import Path
 
-MOTD_FILE = Path("/etc/kids-motd.txt")
+SCRIPT_DIR = Path(__file__).resolve().parent
+for p in (str(SCRIPT_DIR), "/usr/local/bin"):
+    if p not in sys.path:
+        sys.path.insert(0, p)
 
-def lines() -> list[str]:
-    return [l.strip() for l in MOTD_FILE.read_text(encoding="utf-8").splitlines() if l.strip()] if MOTD_FILE.is_file() else []
+import kidskiosk_config as kc
 
-cmd = sys.argv[1] if len(sys.argv) > 1 else "count"
-items = lines()
+def main() -> None:
+    try:
+        args, cfg_arg = kc.pop_config_option(sys.argv[1:])
+        cfg = kc.load_config(kc.resolve_config_path(cfg_arg))
+    except kc.ConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
-if cmd == "add" and len(sys.argv) > 2:
-    msg = " ".join(sys.argv[2:]).strip()
-    items.append(msg)
-    MOTD_FILE.write_text("\n".join(items) + "\n", encoding="utf-8")
-    print(f"[ADDED] Quote #{len(items)}: {msg}")
-elif cmd == "del" and len(sys.argv) > 2 and sys.argv[2].isdigit():
-    idx = int(sys.argv[2]) - 1
-    if 0 <= idx < len(items):
-        removed = items.pop(idx)
-        MOTD_FILE.write_text("\n".join(items) + "\n", encoding="utf-8")
-        print(f"[DELETED] #{idx+1}: {removed}")
-elif cmd == "list":
-    n = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 15
-    for i, line in enumerate(items[-n:], len(items) - min(n, len(items)) + 1):
-        print(f"{i}. {line}")
-elif cmd == "preview":
-    print(random.choice(items) if items else "No quotes found.")
-else:
-    print(f"Total rotating quotes/presets: {len(items)}")
+    motd_file = cfg.quotes_file
+    kc.ensure_parent_dir(motd_file)
+    cmd = args[0] if args else "count"
+    items = kc.read_quote_lines(motd_file)
+
+    if cmd == "add" and len(args) > 1:
+        msg = " ".join(args[1:]).strip()
+        items.append(msg)
+        motd_file.write_text("\n".join(items) + "\n", encoding="utf-8")
+        print(f"[ADDED] Quote #{len(items)}: {msg}")
+    elif cmd == "del" and len(args) > 1 and args[1].isdigit():
+        idx = int(args[1]) - 1
+        if 0 <= idx < len(items):
+            removed = items.pop(idx)
+            motd_file.write_text("\n".join(items) + "\n", encoding="utf-8")
+            print(f"[DELETED] #{idx + 1}: {removed}")
+    elif cmd == "list":
+        n = int(args[1]) if len(args) > 1 and args[1].isdigit() else 15
+        for i, line in enumerate(items[-n:], len(items) - min(n, len(items)) + 1):
+            print(f"{i}. {line}")
+    elif cmd == "preview":
+        print(random.choice(items) if items else "No quotes found.")
+    elif cmd == "packs":
+        active_stem = motd_file.stem
+        for stem in sorted({p.stem for p in cfg.paths.quotes_dir.glob("*.txt")} | {active_stem}):
+            print(f"{stem}{'  (active)' if stem == active_stem else ''}")
+    else:
+        print(f"Total rotating quotes/presets: {len(items)}")
+
+if __name__ == "__main__":
+    main()
