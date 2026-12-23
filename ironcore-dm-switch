@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""DisplayManager D-Bus shim for greetd / kids-kiosk Switch User.
+
+Implements BOTH:
+  - org.gnome.DisplayManager /org/gnome/DisplayManager/LocalDisplayFactory
+      -> CreateTransientDisplay()  (used by GNOME 47+ activateSwitchUser())
+  - org.freedesktop.DisplayManager /org/freedesktop/DisplayManager/Seat0
+      -> SwitchToGreeter(), SwitchToUser(), SwitchToGuest(), Lock()
+
+Because greetd replaces kids-kiosk-ui on vt1 with the user's GNOME Wayland
+session, simply running `chvt 1` is a no-op when the active user is already
+on vt1. Instead, SwitchToGreeter()/CreateTransientDisplay() spawns (or
+reuses) a transient kids-kiosk-ui switcher on a free VT via systemd-run and
+switches to it, keeping all existing graphical user sessions alive and
+resumable via kids-kiosk-ui's graphical_session_for_user() resume path.
+"""
+import subprocess
+import sys
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
+
+FDO_BUS = "org.freedesktop.DisplayManager"
+FDO_SEAT_PATH = "/org/freedesktop/DisplayManager/Seat0"
+FDO_SEAT_IFACE = "org.freedesktop.DisplayManager.Seat"
+
+GNOME_BUS = "org.gnome.DisplayManager"
+GNOME_FACTORY_PATH = "/org/gnome/DisplayManager/LocalDisplayFactory"
+GNOME_FACTORY_IFACE = "org.gnome.DisplayManager.LocalDisplayFactory"
+
+SWITCH_UNIT = "kids-kiosk-switch.service"
+_SWITCH_VT_CACHE = "/run/kids-kiosk-switch.vt"
+
+
+def _active_vts() -> set[int]:
+    used: set[int] = set()
+    out = subprocess.run(
+        ["loginctl", "list-sessions", "--no-legend", "--no-pager"],
+        capture_output=True, text=True, check=False,
+    )
+    for line in out.stdout.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        show = subprocess.run(
+            ["loginctl", "show-session", parts[0], "-p", "VTNr", "--value"],
+            capture_output=True, text=True, check=False,
+        )
+        v = show.stdout.strip()
+        if v.isdigit() and int(v) > 0:
+            used.add(int(v))
+    return used
+
+
+def _pick_free_vt() -> int:
+    used = _active_vts()
+    for vt in (3, 4, 5, 6, 7, 8, 9):
+        if vt not in used:
+            return vt
+    return 6
+
+
+def _log(msg: str) -> None:
+    subprocess.run(["logger", "-t", "ironcore-dm-switch", msg], check=False)
+
+
+def _chvt_to_kiosk_switcher() -> None:
+    # Always lock all active graphical sessions before switching away so
+    # Ctrl+Alt+F1 never drops someone into an unlocked desktop.
+    subprocess.run(["loginctl", "lock-sessions"], check=False)
+
+    # 1. If our transient switcher unit is already running, just switch to its VT.
+    active = subprocess.run(
+        ["systemctl", "is-active", "--quiet", SWITCH_UNIT], check=False
+    )
+    if active.returncode == 0:
+        try:
+            vt_str = open(_SWITCH_VT_CACHE, encoding="utf-8").read().strip()
+            if vt_str.isdigit():
+                _log(f"reusing active {SWITCH_UNIT} on tty{vt_str}")
+                subprocess.run(["chvt", vt_str], check=False)
+                return
+        except OSError:
+            pass
+
+    # 2. If greetd itself is not active, start it and jump to vt1.
+    res = subprocess.run(
+        ["systemctl", "is-active", "--quiet", "greetd.service"], check=False
+    )
+    if res.returncode != 0:
+        _log("greetd inactive; starting greetd and switching to vt1")
+        subprocess.run(["systemctl", "start", "greetd.service"], check=False)
+        subprocess.run(["chvt", "1"], check=False)
+        return
+
+    # 3. Check if a non-user greeter session is already alive on some VT.
+    out = subprocess.run(
+        ["loginctl", "list-sessions", "--no-legend", "--no-pager"],
+        capture_output=True, text=True, check=False,
+    )
+    for line in out.stdout.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        show = subprocess.run(
+            ["loginctl", "show-session", parts[0], "-p", "Class", "-p", "VTNr", "--value"],
+            capture_output=True, text=True, check=False,
+        )
+        vals = [v.strip() for v in show.stdout.splitlines()]
+        if len(vals) >= 2 and vals[0] == "greeter" and vals[1].isdigit() and int(vals[1]) > 0:
+            _log(f"switching to existing greeter session {parts[0]} on tty{vals[1]}")
+            subprocess.run(["chvt", vals[1]], check=False)
+            return
+
+    # 4. Spawn kids-kiosk-ui on a free VT so the caller's GNOME session stays alive.
+    vt = _pick_free_vt()
+    try:
+        with open(_SWITCH_VT_CACHE, "w", encoding="utf-8") as fh:
+            fh.write(f"{vt}\n")
+    except OSError:
+        pass
+    _log(f"spawning {SWITCH_UNIT} on tty{vt}")
+    subprocess.run(["systemctl", "reset-failed", SWITCH_UNIT], check=False)
+    subprocess.run(
+        [
+            "systemd-run",
+            f"--unit={SWITCH_UNIT[:-8]}",
+            "--collect",
+            "-p", "StandardInput=tty",
+            "-p", "StandardOutput=tty",
+            "-p", "StandardError=tty",
+            "-p", f"TTYPath=/dev/tty{vt}",
+            "-p", "TTYReset=yes",
+            "-p", "TTYVHangup=yes",
+            "-p", "Environment=TERM=linux",
+            "/usr/bin/python3", "-u",
+            "/usr/local/bin/kids-kiosk-ui",
+            "--config", "/etc/kids-kiosk/config.json",
+        ],
+        check=False,
+    )
+    subprocess.run(["chvt", str(vt)], check=False)
+
+
+def _find_graphical_session(username: str) -> tuple[str, str] | None:
+    out = subprocess.run(
+        ["loginctl", "list-sessions", "--no-legend", "--no-pager"],
+        capture_output=True, text=True, check=False,
+    )
+    for line in out.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        sid, _uid, user = parts[0], parts[1], parts[2]
+        if user != username:
+            continue
+        show = subprocess.run(
+            ["loginctl", "show-session", sid, "-p", "Type", "-p", "VTNr", "-p", "Class", "--value"],
+            capture_output=True, text=True, check=False,
+        )
+        vals = [v.strip() for v in show.stdout.splitlines()]
+        if len(vals) >= 3:
+            stype, vtnr, sclass = vals[0], vals[1], vals[2]
+            if stype in ("wayland", "x11") and sclass == "user" and vtnr.isdigit():
+                return sid, vtnr
+    return None
+
+
+class DisplayManagerRoot(dbus.service.Object):
+    def __init__(self, bus: dbus.SystemBus):
+        super().__init__(bus, "/org/freedesktop/DisplayManager")
+
+    @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature="ss", out_signature="v")
+    def Get(self, interface_name, property_name):
+        if interface_name == FDO_BUS and property_name == "Seats":
+            return dbus.Array([dbus.ObjectPath(FDO_SEAT_PATH)], signature="o")
+        raise dbus.exceptions.DBusException(
+            f"Unknown property {interface_name}.{property_name}",
+            name="org.freedesktop.DBus.Error.InvalidArgs",
+        )
+
+    @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface_name):
+        if interface_name == FDO_BUS:
+            return {"Seats": dbus.Array([dbus.ObjectPath(FDO_SEAT_PATH)], signature="o")}
+        return {}
+
+
+class DisplayManagerSeat(dbus.service.Object):
+    def __init__(self, bus: dbus.SystemBus):
+        super().__init__(bus, FDO_SEAT_PATH)
+
+    @dbus.service.method(FDO_SEAT_IFACE, in_signature="", out_signature="")
+    def SwitchToGreeter(self):
+        _chvt_to_kiosk_switcher()
+
+    @dbus.service.method(FDO_SEAT_IFACE, in_signature="ss", out_signature="")
+    def SwitchToUser(self, username, session_name):
+        target = str(username).strip()
+        if target:
+            found = _find_graphical_session(target)
+            if found:
+                sid, vtnr = found
+                subprocess.run(["loginctl", "unlock-session", sid], check=False)
+                subprocess.run(["loginctl", "activate", sid], check=False)
+                subprocess.run(["chvt", str(vtnr)], check=False)
+                return
+        _chvt_to_kiosk_switcher()
+
+    @dbus.service.method(FDO_SEAT_IFACE, in_signature="s", out_signature="")
+    def SwitchToGuest(self, session_name):
+        _chvt_to_kiosk_switcher()
+
+    @dbus.service.method(FDO_SEAT_IFACE, in_signature="", out_signature="")
+    def Lock(self):
+        _chvt_to_kiosk_switcher()
+
+
+class GnomeLocalDisplayFactory(dbus.service.Object):
+    def __init__(self, bus: dbus.SystemBus):
+        super().__init__(bus, GNOME_FACTORY_PATH)
+
+    @dbus.service.method(GNOME_FACTORY_IFACE, in_signature="", out_signature="o")
+    def CreateTransientDisplay(self):
+        _chvt_to_kiosk_switcher()
+        return dbus.ObjectPath("/org/gnome/DisplayManager/Displays/0")
+
+
+def main() -> int:
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SystemBus()
+    _fdo_name = dbus.service.BusName(FDO_BUS, bus)
+    _gnome_name = dbus.service.BusName(GNOME_BUS, bus)
+    _root = DisplayManagerRoot(bus)
+    _seat = DisplayManagerSeat(bus)
+    _factory = GnomeLocalDisplayFactory(bus)
+    loop = GLib.MainLoop()
+    try:
+        loop.run()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

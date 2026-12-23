@@ -1,0 +1,13 @@
+[Unit]
+Description=IronCore DisplayManager D-Bus shim for greetd Switch User
+After=dbus.service greetd.service
+Wants=dbus.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/ironcore-dm-switch
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

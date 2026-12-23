@@ -24,22 +24,50 @@ Config resolution: --config PATH  >  $KIDS_KIOSK_CONFIG  >  ~/.config/kids-kiosk
 
 Shell login: when ``rules.shell_pin_required`` is true (default), pressing the
 shell login key prompts for a PIN inline. After authentication, an embedded
-root PTY shell is displayed below a red ``NOTICE: ROOT TERMINAL (ACTIVE)`` banner.
-The shell respects ``rules.shell_idle_timeout_seconds`` (default 180, 0 = disabled)
-and confines output to the left pane via an ANSI scroll region.
+root PTY shell is displayed below a red ``NOTICE: ROOT TERMINAL (ACTIVE)``
+banner. The shell respects ``rules.shell_idle_timeout_seconds`` (default 180,
+0 = disabled) and all PTY output is rendered through an in-memory character
+grid (``_ShellViewport``) that clamps it strictly to the left pane, so the
+kid-sysmon sidebar, the header, and the footer can never be corrupted.
 
 If ``shell_pin_required`` is true and no ``__shell__`` PIN has been enrolled
 yet, the user is prompted to set a 4–6 digit PIN on first use, just like user
 profiles.
 """
+import codecs, fcntl, pty, signal, struct
 import threading, traceback, os, select, subprocess, sys, termios, time, tty
+import json
+import socket
 from datetime import datetime
 from zoneinfo import ZoneInfo
+
+# A greeter may run with stdout connected to a pipe (greetd captures it) rather
+# than a real TTY. Ignore SIGPIPE so a broken output pipe never kills the
+# greeter; writes that fail are simply dropped, keeping the login menu alive.
+signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+
+def _stdout_write(text: str) -> None:
+    """Write *text* to the greeter's display.
+
+    greetd wires the greeter's stdin/stderr to the VT and stdout to a pipe,
+    so TUI output goes to ``sys.stdout`` (the pipe greetd reads) — never
+    reopen ``/dev/tty1`` (the greeter user, e.g. ``greeter``, lacks permission
+    on the root-owned ``crw-------`` /dev/tty1). Writes tolerate a closed
+    pipe so a broken output pipe never kills the greeter.
+    """
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except (BrokenPipeError, OSError):
+        pass
+
 
 try:
     from kidskiosk_config import (
         ConfigError, ensure_parent_dir, hash_pin, load_config, load_json,
         pick_quote, pop_config_option, pop_shell_timeout, resolve_config_path, save_json,
+        VERSION,
     )
 except ImportError:
     sys.exit("kids-kiosk: kidskiosk_config.py must be installed next to kids-kiosk-ui (see README.md).")
@@ -71,13 +99,40 @@ except Exception:
     kid_sysmon = None  # sidebar degrades gracefully when the module is missing
 
 
+# Cached terminal size (set once at startup, never re-detected).
+# Prevents the UI layout from changing after the initial render,
+# which stabilizes the display under greetd where terminal size
+# detection can fluctuate.
+_TERMINAL_SIZE_CACHE: tuple[int, int] | None = None
+
+
 def terminal_size() -> tuple[int, int]:
-    """(columns, rows) with sane clamps for odd/zero-sized ptys."""
+    global _TERMINAL_SIZE_CACHE
+    if _TERMINAL_SIZE_CACHE is not None:
+        return _TERMINAL_SIZE_CACHE
     cols = rows = 0
-    try:
-        cols, rows = os.get_terminal_size(sys.stdout.fileno())
-    except (AttributeError, OSError, ValueError):
-        pass
+    for stream in (sys.stdout, sys.stdin):
+        try:
+            if stream.isatty():
+                winsz = fcntl.ioctl(stream.fileno(), termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
+                w_rows, w_cols = struct.unpack("HHHH", winsz)[:2]
+                if w_cols > 0 and w_rows > 0:
+                    cols, rows = w_cols, w_rows
+                    break
+        except (OSError, ValueError):
+            pass
+    if cols <= 0 or rows <= 0:
+        try:
+            fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+            try:
+                winsz = fcntl.ioctl(fd, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
+                w_rows, w_cols = struct.unpack("HHHH", winsz)[:2]
+                cols = cols or w_cols
+                rows = rows or w_rows
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
     if cols <= 0:
         try:
             cols = int(os.environ.get("COLUMNS", "0"))
@@ -88,7 +143,8 @@ def terminal_size() -> tuple[int, int]:
             rows = int(os.environ.get("LINES", "0"))
         except ValueError:
             rows = 0
-    return (cols if cols >= 40 else 80, rows if rows >= 10 else 24)
+    _TERMINAL_SIZE_CACHE = (cols if cols >= 40 else 80, rows if rows >= 10 else 24)
+    return _TERMINAL_SIZE_CACHE
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[mK]")
@@ -111,6 +167,173 @@ def _center(line: str, width: int) -> str:
     return " " * left + line
 
 
+def graphical_logged_in_users() -> list[str]:
+    """Linux usernames that currently have an active graphical (wayland/x11,
+    non-greeter) session via loginctl.
+
+    Used to render ``(logged in)`` beside kiosk menu profiles whose
+    ``target_user`` has a live graphical desktop.
+    """
+    users: list[str] = []
+    try:
+        out = subprocess.run(
+            ["loginctl", "list-sessions", "--no-legend"],
+            capture_output=True, text=True, timeout=3,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return users
+    for line in out.splitlines():
+        sid = line.split()[0] if line.split() else ""
+        if not sid:
+            continue
+        try:
+            info = subprocess.run(
+                ["loginctl", "show-session", sid, "-p", "Type", "-p", "Name",
+                 "-p", "Class"],
+                capture_output=True, text=True, timeout=3,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        name = ""
+        for kv in info.split():
+            if kv.startswith("Name="):
+                name = kv[len("Name="):]
+        if ("Type=wayland" in info or "Type=x11" in info) and \
+           "Class=greeter" not in info and not name.startswith("gdm"):
+            if name and name not in users:
+                users.append(name)
+    return users
+
+
+def graphical_session_for_user(username: str) -> tuple[str, str] | None:
+    """Return ``(sid, vtnr)`` of an active graphical session for *username*.
+
+    Used for multi-user resume: switching back to a user who already has a
+    live wayland/x11 session jumps straight into that desktop instead of
+    starting a new one. Returns None when no such session exists.
+    """
+    try:
+        out = subprocess.run(
+            ["loginctl", "list-sessions", "--no-legend"],
+            capture_output=True, text=True, timeout=3,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in out.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        sid = parts[0]
+        try:
+            info = subprocess.run(
+                ["loginctl", "show-session", sid, "-p", "Type", "-p", "Name",
+                 "-p", "Class", "-p", "State", "-p", "VTNr"],
+                capture_output=True, text=True, timeout=3,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        fields: dict[str, str] = {}
+        for kv in info.split():
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                fields[k] = v
+        if fields.get("Name") != username:
+            continue
+        if fields.get("Type") not in ("wayland", "x11"):
+            continue
+        if fields.get("Class") == "greeter" or fields.get("Name", "").startswith("gdm"):
+            continue
+        vtnr = fields.get("VTNr", "0")
+        if vtnr and vtnr != "0":
+            return (sid, vtnr)
+    return None
+
+
+def greetd_login(username: str, cmd: list[str], env: list[str]) -> None:
+    """Authenticate and launch a session via greetd's native IPC socket.
+
+    Connects to ``GREETD_SOCK`` (AF_UNIX) and speaks greetd's standard
+    4-byte native-uint32 length-prefixed UTF-8 JSON framing:
+
+      1. send ``{"type": "create_session", "username": username}``
+      2. on ``auth_message`` (visible/secret) post an empty response
+         (kids-kiosk-ui already verified the user's salted PIN and
+         /etc/pam.d/greetd uses pam_permit.so, so no Linux password is
+         prompted); on info/error post an empty response
+      3. on ``success`` send ``{"type": "start_session", "cmd": ..., "env": ...}``
+         and exit kids-kiosk-ui cleanly so greetd hands vt1 to gnome-session
+      4. on ``error`` send ``{"type": "cancel_session"}`` and raise
+
+    Raises RuntimeError when GREETD_SOCK is unset or greetd rejects the
+    session; callers are expected to fall back to the launcher.
+    """
+    sock_path = os.environ.get("GREETD_SOCK")
+    if not sock_path:
+        raise RuntimeError("GREETD_SOCK not set; greetd IPC unavailable")
+
+    def _send(sock: socket.socket, obj: dict) -> None:
+        data = json.dumps(obj).encode("utf-8")
+        sock.sendall(struct.pack("=I", len(data)) + data)
+
+    def _recv(sock: socket.socket) -> dict | None:
+        header = b""
+        while len(header) < 4:
+            chunk = sock.recv(4 - len(header))
+            if not chunk:
+                return None
+            header += chunk
+        (length,) = struct.unpack("=I", header)
+        buf = b""
+        while len(buf) < length:
+            chunk = sock.recv(length - len(buf))
+            if not chunk:
+                return None
+            buf += chunk
+        return json.loads(buf.decode("utf-8"))
+
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.connect(sock_path)
+            _send(s, {"type": "create_session", "username": username})
+            while True:
+                msg = _recv(s)
+                if msg is None:
+                    raise RuntimeError("greetd closed the connection")
+                mtype = msg.get("type")
+                if mtype == "auth_message":
+                    am_type = msg.get("auth_message_type", "")
+                    if am_type in ("visible", "secret"):
+                        _send(s, {"type": "post_auth_message_response", "response": ""})
+                    else:
+                        _send(s, {"type": "post_auth_message_response"})
+                elif mtype == "success":
+                    _send(s, {"type": "start_session", "cmd": cmd, "env": env})
+                    reply = _recv(s)
+                    if reply is None:
+                        raise RuntimeError("greetd closed the connection after start_session")
+                    if reply.get("type") == "error":
+                        _send(s, {"type": "cancel_session"})
+                        raise RuntimeError(
+                            f"greetd start_session error: {reply.get('message', reply)}")
+                    if reply.get("type") == "success":
+                        sys.stdout.flush()
+                        sys.stderr.flush()
+                        os._exit(0)
+                        return
+                    raise RuntimeError(f"unexpected greetd start_session reply: {reply}")
+                elif mtype == "error":
+                    _send(s, {"type": "cancel_session"})
+                    raise RuntimeError(
+                        f"greetd error: {msg.get('message', msg)}")
+                # Unknown message types are ignored; keep waiting.
+    except SystemExit:
+        raise
+    except Exception as exc:  # pragma: no cover - runtime fallback path
+        print(f"kids-kiosk: greetd login failed for {username}: {exc}",
+              file=sys.stderr)
+        raise
+
+
 # Bytes read ahead while decoding an escape sequence, returned by the next
 # read_key() call so a key queued right after ESC is never eaten.
 _key_pushback: list[str] = []
@@ -129,8 +352,24 @@ def _read_byte(fd: int, timeout: float) -> str:
 
 
 def read_key(timeout: float | None = None) -> str:
+    """Read one key from the controlling terminal.
+
+    Under greetd the greeter is not in the foreground process group of tty1,
+    so terminal attribute queries and reads can fail with EIO. Every terminal
+    operation is guarded here: on any failure we block briefly (so the greeter
+    doesn't spin) and return "" (no key), keeping the login menu alive until a
+    physical user logs in at the console.
+    """
     fd = sys.stdin.fileno()
-    old = termios.tcgetattr(fd)
+    try:
+        old = termios.tcgetattr(fd)
+    except (termios.error, OSError) as _e:
+        if timeout is not None:
+            try:
+                select.select([fd], [], [], timeout)
+            except (OSError, ValueError):
+                pass
+        return ""
     try:
         tty.setraw(fd, termios.TCSANOW)
         if _key_pushback:
@@ -140,49 +379,76 @@ def read_key(timeout: float | None = None) -> str:
             if not r:
                 return ""
         ch = os.read(fd, 1).decode("utf-8", errors="ignore")
-        if ch == "\x1b":
-            # Arrow keys arrive as ESC [ A/B (CSI) or ESC O A/B (SS3). Read the
-            # following bytes one at a time so anything queued after the arrow
-            # (e.g. a fast Enter) stays in the input queue for the next call.
+    except (termios.error, OSError):
+        # Not the foreground process group (greetd greeter case): no key.
+        try:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        except (termios.error, OSError):
+            pass
+        if timeout is not None:
+            try:
+                select.select([fd], [], [], timeout)
+            except (OSError, ValueError):
+                pass
+        return ""
+    if ch == "\x1b":
+        # Arrow keys arrive as ESC [ A/B (CSI) or ESC O A/B (SS3). Read the
+        # following bytes one at a time so anything queued after the arrow
+        # (e.g. a fast Enter) stays in the input queue for the next call.
+        try:
             second = _read_byte(fd, 0.06)
-            if second in ("[", "O"):
+        except (termios.error, OSError):
+            second = ""
+        if second in ("[", "O"):
+            try:
                 third = _read_byte(fd, 0.06)
-                if third == "A":
-                    return "up"
-                if third == "B":
-                    return "down"
-                if third:
-                    _key_pushback.append(third)
-                return ""
-            if second:
-                _key_pushback.append(second)
+            except (termios.error, OSError):
+                third = ""
+            if third == "A":
+                return "up"
+            if third == "B":
+                return "down"
+            if third:
+                _key_pushback.append(third)
             return ""
-        return ch
-    finally:
+        if second:
+            _key_pushback.append(second)
+        return ""
+    try:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    except (termios.error, OSError):
+        pass
+    return ch
 
 
-def read_masked_pin(prompt: str, max_len: int = 6) -> str:
-    sys.stdout.write(prompt)
-    sys.stdout.flush()
+def read_masked_pin(prompt: str, max_len: int = 6, *, cancel_on_esc: bool = False) -> str:
+    """Read a PIN one digit at a time, echoing ``*``.
+
+    Returns the entered digits ("" on Ctrl+C or empty Enter). With
+    ``cancel_on_esc`` a bare Esc / arrow key also cancels immediately, which
+    the shell PIN gate uses so Esc never leaves the kiosk menu.
+    """
+    _stdout_write(prompt)
     buf: list[str] = []
     while True:
         ch = read_key()
         if ch in ("\r", "\n"):
-            print("")
+            _stdout_write("\n")
             return "".join(buf)
         elif ch in ("\x7f", "\b"):
             if buf:
                 buf.pop()
-                sys.stdout.write("\b \b")
-                sys.stdout.flush()
+                _stdout_write("\b \b")
         elif ch == "\x03":
-            print("")
+            _stdout_write("\n")
+            return ""
+        elif cancel_on_esc and ch == "":
+            # Bare Esc / arrow key — cancel without consuming the key queue.
+            _stdout_write("\n")
             return ""
         elif ch.isdigit() and len(buf) < max_len:
             buf.append(ch)
-            sys.stdout.write("*")
-            sys.stdout.flush()
+            _stdout_write("*")
 
 
 def verify_or_enroll_pin(cfg, who: str) -> bool:
@@ -223,27 +489,27 @@ def verify_shell_pin(cfg) -> bool:
     enroll a 4-6 digit PIN on first use just like user profiles.
 
     Returns True if PIN is correct/correctly enrolled, False otherwise.
-    If PIN is wrong or user cancels (Esc/Ctrl+C), stays on the menu without
-    spawning a shell.
+    A wrong PIN, Esc, or Ctrl+C never leaves the kiosk menu: False simply
+    makes the caller stay on the menu without spawning a shell.
     """
     pins = load_json(cfg.paths.pins_file, {})
     min_d = cfg.rules["pin_min_digits"]
     max_d = cfg.rules["pin_max_digits"]
 
     if not cfg.rules["shell_pin_required"]:
-        # Shell login disabled in rules; treat as approved but immediately exit
+        # No PIN required for the shell — go straight through.
         return True
 
     if "__shell__" not in pins:
         # No shell PIN enrolled yet — prompt to set one (4-6 digits)
         print("\n=== Shell Login Enrollment ===")
         print("No shell PIN has been set yet.")
-        p1 = read_masked_pin(f"Choose a {min_d}-to-{max_d}-digit shell PIN: ", max_d)
+        p1 = read_masked_pin(f"Choose a {min_d}-to-{max_d}-digit shell PIN: ", max_d, cancel_on_esc=True)
         if not p1 or len(p1) < min_d:
             print("PIN too short or cancelled. Returning to menu...")
             time.sleep(1)
             return False
-        p2 = read_masked_pin("Confirm shell PIN: ", max_d)
+        p2 = read_masked_pin("Confirm shell PIN: ", max_d, cancel_on_esc=True)
         if p1 != p2:
             print("PINs didn't match! Returning to menu...")
             time.sleep(1)
@@ -255,9 +521,9 @@ def verify_shell_pin(cfg) -> bool:
 
     # Shell PIN already enrolled — ask for verification
     for attempt in range(cfg.rules["pin_max_attempts"]):
-        entered = read_masked_pin(f"\nEnter shell PIN (attempt {attempt + 1}/{cfg.rules['pin_max_attempts']}): ", max_d)
+        entered = read_masked_pin(f"\nEnter shell PIN (attempt {attempt + 1}/{cfg.rules['pin_max_attempts']}): ", max_d, cancel_on_esc=True)
         if not entered:
-            # User cancelled (Esc/Ctrl+C during PIN entry)
+            # User cancelled (Esc/Ctrl+C during PIN entry) — stay on menu.
             return False
         if hash_pin("__shell__", entered) == pins["__shell__"]:
             return True
@@ -324,18 +590,33 @@ class SidebarCollector:
 
 
 def redraw_sidebar(layout: dict, lines: list[str]) -> None:
-    """Rewrite just the sidebar block in place (no full-screen flicker)."""
-    row0, col0 = layout["sidebar_row"], layout["sidebar_col"]
-    buf = [f"\033[{row0 + i};{col0}H{line}\033[K" for i, line in enumerate(lines)]
-    sys.stdout.write("".join(buf))
-    sys.stdout.flush()
+    """Rewrite just the sidebar block in place without corrupting main pane or footer."""
+    row0, col0 = layout.get("sidebar_row", 0), layout.get("sidebar_col", 0)
+    if row0 <= 0 or col0 <= 0:
+        return
+    height = layout.get("height", 24)
+    side_w = layout.get("side_w", 0)
+    max_rows = max(0, (height - 1) - row0)
+    buf = ["\033[?25l"]
+    for i, line in enumerate(lines[:max_rows]):
+        clean = line.replace("\r", "").replace("\n", " ")
+        if side_w > 0:
+            clean = _pad(clean, side_w)
+        buf.append(f"\033[{row0 + i};{col0}H{clean}\033[0m\033[K")
+    prompt_row = layout.get("prompt_row", 0)
+    if prompt_row > 0:
+        prompt_col = layout.get("prompt_col", 1)
+        buf.append(f"\033[{prompt_row};{prompt_col}H")
+    buf.append("\033[?25h")
+    _stdout_write("".join(buf))
 
 
 # ---------------------------------------------------------------------------
 # Screen drawing
 # ---------------------------------------------------------------------------
 
-def draw_screen(cfg, quote: str, notes: list[dict], sidebar_lines: list[str], selected_idx: int = 0) -> dict:
+def draw_screen(cfg, quote: str, notes: list[dict], sidebar_lines: list[str],
+                selected_idx: int = 0, logged_in_users: list[str] | None = None) -> dict:
     """Render the full frame; returns layout metadata for in-place updates."""
     width, height = terminal_size()
     sb = cfg.sidebar
@@ -365,13 +646,19 @@ def draw_screen(cfg, quote: str, notes: list[dict], sidebar_lines: list[str], se
             subsep,
             "",
         ])
-    name_width = max(len(p.display_name) for p in cfg.profiles)
+    logged_in_users = logged_in_users or []
+    name_width = max(
+        len(p.display_name) + (len(" (logged in)") if p.target_user in logged_in_users else 0)
+        for p in cfg.profiles
+    )
     host_short = socket.gethostname().split(".")[0] or "kiosk"
     menu_entries: list[tuple[str, str, str]] = []
     for p in cfg.profiles:
         name_col = "\033[1;31m" if getattr(p, "role", "") == "admin" else "\033[1;36m"
-        colored = f"\033[1;32m[{p.key}]\033[0m {name_col}{p.display_name:<{name_width}}\033[0m   \033[90m({p.desktop_label})\033[0m"
-        plain = f"[{p.key}] {p.display_name:<{name_width}}   ({p.desktop_label})"
+        logged_in_tag = " (logged in)" if p.target_user in logged_in_users else ""
+        display = f"{p.display_name}{logged_in_tag}"
+        colored = f"\033[1;32m[{p.key}]\033[0m {name_col}{display:<{name_width}}\033[0m   \033[90m({p.desktop_label})\033[0m"
+        plain = f"[{p.key}] {display:<{name_width}}   ({p.desktop_label})"
         menu_entries.append((p.key.lower(), colored, plain))
     if cfg.rules["allow_shell_login"]:
         sk = cfg.rules["shell_login_key"]
@@ -403,7 +690,7 @@ def draw_screen(cfg, quote: str, notes: list[dict], sidebar_lines: list[str], se
     _max_w = max((len(h) for h in cfg.ascii_header), default=0)
     _pad_l = max(0, (width - _max_w) // 2)
     header = [f"\033[1;32m{(" " * _pad_l + h).ljust(width)}\033[0m" if h.strip() else " " * width for h in cfg.ascii_header]
-    footer = f"\033[32m{_center(cfg.footer['text'], width)}\033[0m"
+    footer = f"\033[32m{_center(cfg.footer['text'] + f"  •  {VERSION}", width)}\033[0m"
 
     pane_rows: list[str] = []
     if side_by_side:
@@ -426,9 +713,11 @@ def draw_screen(cfg, quote: str, notes: list[dict], sidebar_lines: list[str], se
         "width": width,
         "height": height,
         "main_w": main_w,
+        "side_w": side_w,
         "clock_row": len(header) + 3,
         "clock_col": len(cfg.welcome_line) + 6,
         "prompt_row": len(header) + 2 + len(main_lines),
+        "prompt_col": min(main_w, _vis_len(prompt) + 1),
     }
     if side_by_side:
         layout["sidebar_row"] = len(header) + 2
@@ -439,9 +728,12 @@ def draw_screen(cfg, quote: str, notes: list[dict], sidebar_lines: list[str], se
     else:
         layout["sidebar_row"] = layout["sidebar_col"] = 0
 
-    sys.stdout.write("\033[?25l\033[2J\033[H" + "\n".join(frame))
-    sys.stdout.write(f"\033[{layout['prompt_row']};1H{_pad(prompt, main_w)}\033[?25h")
-    sys.stdout.flush()
+    if len(frame) <= height:
+        body = "".join(f"\033[{r};1H{row}" for r, row in enumerate(frame, 1))
+    else:
+        body = "\n".join(frame)
+    _stdout_write("\033[?25l\033[H\033[2J" + body)
+    _stdout_write(f"\033[{layout['prompt_row']};1H{_pad(prompt, main_w)}\033[{layout['prompt_row']};{layout['prompt_col']}H\033[?25h")
     return layout
 
 
@@ -458,8 +750,12 @@ def _fmt_duration(seconds: float) -> str:
         return f"{h}h {m:02d}m {s:02d}s"
     return f"{m}m {s:02d}s"
 
-def log_session_event(cfg, who: str, event: str, target_user: str = "", tty_name: str = "", duration_sec: float | None = None) -> None:
-    """Append clean LOGIN/LOGOUT lines to master session.log and <user>.log."""
+def log_session_event(cfg, who: str, event: str, target_user: str = "", tty_name: str = "", duration_sec: float | None = None, reason: str = "") -> None:
+    """Append clean LOGIN/LOGOUT lines to master session.log and <user>.log.
+
+    ``reason`` is optional free-form context (e.g. ``idle_timeout``) appended
+    as ``reason=...``; existing callers keep working unchanged.
+    """
     try:
         log_dir = cfg.paths.effective_log_dir
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -471,6 +767,8 @@ def log_session_event(cfg, who: str, event: str, target_user: str = "", tty_name
             parts.append(f"tty={tty_name}")
         if duration_sec is not None:
             parts.append(f"duration={_fmt_duration(duration_sec)}")
+        if reason:
+            parts.append(f"reason={reason}")
         line = " | ".join(parts) + "\n"
         for fname in ("session.log", f"{_safe_log_slug(who)}.log"):
             with (log_dir / fname).open("a", encoding="utf-8") as fh:
@@ -492,24 +790,241 @@ def seed_chores_if_first_run(cfg) -> None:
     save_json(notes_file, seeded)
 
 
-def run_shell_session(cfg, tty_name: str) -> None:
+class _ShellViewport:
+    """In-memory character grid that clamps embedded shell output.
+
+    All PTY output bytes are fed through this grid; only fixed-position
+    redraws of the grid rows are written to the real terminal, so neither
+    long lines nor scrolling can ever touch the ``│`` separator column,
+    the kid-sysmon sidebar, the header, or the footer. Handles the subset
+    of terminal control a login bash actually emits (CR/LF/BS/TAB plus the
+    common CSI cursor/erase/insert/delete sequences) and ignores the rest
+    (colors, private modes, OSC strings).
+    """
+
+    def __init__(self, rows: int, cols: int, top_row: int, side_by_side: bool):
+        self.rows = max(1, rows)
+        self.cols = max(1, cols)
+        self.top_row = top_row  # 1-based screen row of grid row 0
+        self.side_by_side = side_by_side
+        self.grid = [[" "] * self.cols for _ in range(self.rows)]
+        self.cy = 0
+        self.cx = 0
+        self._wrap = False  # xterm-style "pending wrap" flag
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    # -- grid helpers ---------------------------------------------------------
+    def _scroll_up(self) -> None:
+        del self.grid[0]
+        self.grid.append([" "] * self.cols)
+
+    def _newline(self) -> None:
+        self._wrap = False
+        if self.cy < self.rows - 1:
+            self.cy += 1
+        else:
+            self._scroll_up()
+
+    def _put(self, ch: str) -> None:
+        if self._wrap:
+            self.cx = 0
+            self._wrap = False
+            self._newline()
+        self.grid[self.cy][self.cx] = ch
+        self.cx += 1
+        if self.cx >= self.cols:
+            self.cx = self.cols - 1
+            self._wrap = True
+
+    def _erase_range(self, r0: int, c0: int, r1: int, c1: int) -> None:
+        for r in range(max(0, r0), min(self.rows - 1, r1) + 1):
+            row = self.grid[r]
+            start = c0 if r > r0 else 0
+            end = min(self.cols - 1, c1) if r < r1 else self.cols - 1
+            for c in range(start, end + 1):
+                row[c] = " "
+
+    # -- byte-stream feed -------------------------------------------------------
+    def feed(self, data: bytes) -> None:
+        text = self._decoder.decode(data)
+        i, n = 0, len(text)
+        while i < n:
+            ch = text[i]
+            if ch == "\x1b":
+                i = self._escape(text, i)
+                continue
+            if ch == "\r":
+                self.cx = 0
+                self._wrap = False
+            elif ch == "\n":
+                self._newline()
+            elif ch in ("\b", "\x08"):
+                self.cx = max(0, self.cx - 1)
+                self._wrap = False
+            elif ch == "\t":
+                self.cx = min(self.cols - 1, (self.cx // 8 + 1) * 8)
+            elif ch == "\x07":
+                pass  # bell
+            elif ord(ch) >= 32:
+                self._put(ch)
+            i += 1
+
+    def _escape(self, text: str, i: int) -> int:
+        """Apply (or skip) the escape sequence at text[i]; return next index."""
+        j = i + 1
+        n = len(text)
+        if j >= n:
+            return n
+        c = text[j]
+        if c == "[":  # CSI: params 0x30-0x3F, intermediates 0x20-0x2F, one final
+            j += 1
+            start = j
+            while j < n and 0x20 <= ord(text[j]) <= 0x3F:
+                j += 1
+            if j >= n:
+                return n
+            params, final = text[start:j], text[j]
+            self._csi(params, final)
+            return j + 1
+        if c == "]":  # OSC string, terminated by BEL or ST (ESC \)
+            j += 1
+            while j < n:
+                if text[j] == "\x07":
+                    return j + 1
+                if text[j] == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+                    return j + 2
+                j += 1
+            return n
+        if c in "()#*+":  # character-set designation (ESC ( 0, etc.)
+            return min(n, j + 2)
+        return j + 1  # any other two-byte escape
+
+    def _csi(self, params: str, final: str) -> None:
+        if params[:1] in ("?", ">", "!", "<", "="):
+            return  # private/mode sequences — we own cursor visibility & modes
+        nums = [int(p) for p in params.split(";") if p.isdigit()]
+
+        def arg(idx: int, default: int = 1) -> int:
+            return nums[idx] if idx < len(nums) and nums[idx] > 0 else default
+
+        if final in ("H", "f"):
+            self.cy = min(max(0, arg(0) - 1), self.rows - 1)
+            self.cx = min(max(0, arg(1) - 1), self.cols - 1)
+            self._wrap = False
+        elif final == "A":
+            self.cy = max(0, self.cy - arg(0))
+        elif final == "B":
+            self.cy = min(self.rows - 1, self.cy + arg(0))
+        elif final == "C":
+            self.cx = min(self.cols - 1, self.cx + arg(0))
+        elif final == "D":
+            self.cx = max(0, self.cx - arg(0))
+        elif final == "G":
+            self.cx = min(self.cols - 1, arg(0) - 1)
+        elif final == "d":
+            self.cy = min(self.rows - 1, arg(0) - 1)
+        elif final == "J":
+            mode = nums[0] if nums else 0
+            if mode == 1:
+                self._erase_range(0, 0, self.cy, self.cx)
+            elif mode == 2:
+                self._erase_range(0, 0, self.rows - 1, self.cols - 1)
+            else:
+                self._erase_range(self.cy, self.cx, self.rows - 1, self.cols - 1)
+        elif final == "K":
+            mode = nums[0] if nums else 0
+            if mode == 1:
+                self._erase_range(self.cy, 0, self.cy, self.cx)
+            elif mode == 2:
+                self._erase_range(self.cy, 0, self.cy, self.cols - 1)
+            else:
+                self._erase_range(self.cy, self.cx, self.cy, self.cols - 1)
+        elif final == "P":  # delete characters at cursor
+            count = arg(0)
+            row = self.grid[self.cy]
+            del row[self.cx:self.cx + count]
+            row.extend([" "] * count)
+        elif final == "@":  # insert blank characters at cursor
+            count = arg(0)
+            row = self.grid[self.cy]
+            row[self.cx:self.cx] = [" "] * count
+            del row[self.cols:]
+        elif final == "X":  # erase characters
+            count = arg(0)
+            row = self.grid[self.cy]
+            for k in range(self.cx, min(self.cols, self.cx + count)):
+                row[k] = " "
+        elif final in ("L", "M"):  # insert / delete lines at the cursor row
+            count = arg(0)
+            blank = [" "] * self.cols
+            if final == "L":
+                for _ in range(count):
+                    self.grid.insert(self.cy, list(blank))
+                    del self.grid[self.rows:]
+            else:
+                for _ in range(count):
+                    if self.cy < len(self.grid):
+                        del self.grid[self.cy]
+                    self.grid.append(list(blank))
+        # Everything else (SGR "m", modes "h"/"l", DECSTBM "r", scroll "S"/"T",
+        # cursor save/restore "s"/"u", ...) is intentionally ignored: the grid
+        # is always the full viewport, so scroll regions and saved cursors are
+        # meaningless here.
+
+    # -- rendering ----------------------------------------------------------------
+    def render(self, out) -> None:
+        """Rewrite every grid row at its fixed screen position.
+
+        Each row write covers exactly ``cols`` cells plus the ``│`` separator
+        (when side-by-side), so sidebar columns are never touched.
+        """
+        sep = "│" if self.side_by_side else ""
+        buf = []
+        for i, row in enumerate(self.grid):
+            text = "".join(row)
+            if len(text) > self.cols:
+                text = text[: self.cols]
+            buf.append(f"\033[{self.top_row + i};1H{text.ljust(self.cols)}{sep}")
+        buf.append(self._cursor_seq() + "\033[?25h")
+        try:
+            out.write("".join(buf))
+            out.flush()
+        except (BrokenPipeError, OSError):
+            pass  # greeter stdout is a pipe; dropping the frame keeps it alive
+
+    def _cursor_seq(self) -> str:
+        return f"\033[{self.top_row + self.cy};{min(self.cx, self.cols - 1) + 1}H"
+
+    def show_cursor(self) -> None:
+        """Re-position the cursor after an out-of-band write (sidebar redraw)."""
+        _stdout_write(self._cursor_seq() + "\033[?25h")
+
+
+def run_shell_session(cfg, tty_name: str, collector=None, sidebar_lines: list[str] | None = None) -> None:
     """Run an embedded root shell pane inside the kiosk UI.
 
-    Features:
-    - PIN-gated entry via verify_shell_pin()
-    - PTY-based /bin/bash -l confined to the left pane
-    - ANSI scroll region confines output below the NOTICE banner
-    - Idle timeout (shell_idle_timeout_seconds) gracefully terminates the shell
-    - Exit / Ctrl+D logs LOGOUT and returns to the kiosk menu
-    - Header, sidebar, and footer remain fixed and static throughout
-    """
-    from kidskiosk_config import hash_pin
+    Layout (identical geometry to the main menu, kept stationary):
+      * full-width green IRONCORE header + welcome/clock rule on top,
+      * kid-sysmon sidebar on the right behind the ``│`` at column
+        ``main_w + 1`` with periodic background refreshes,
+      * full-width green attribution footer pinned to row ``height``,
+      * red ``NOTICE: ROOT TERMINAL (ACTIVE)`` banner as the left pane's
+        first row, with a ``shell_rows`` x ``main_w`` PTY viewport strictly
+        below it and above the footer.
 
+    The PTY child gets the correct winsize (rows, cols, 0, 0) via TIOCSWINSZ.
+    ``sys.stdin`` is put in raw mode for the duration and every byte read is
+    forwarded to the shell; PTY output is rendered through ``_ShellViewport``
+    so nothing can spill into the sidebar, header, or footer. ``exit`` /
+    Ctrl+D or an idle timeout (``shell_idle_timeout_seconds``, 0 = disabled)
+    terminates the child, logs LOGOUT, restores termios, and returns to the
+    menu.
+    """
     # --- PIN verification ---
     if not verify_shell_pin(cfg):
         return  # stay on menu, no shell spawned
 
-    # --- Calculate left-pane geometry ---
+    # --- Geometry: identical to draw_screen() so the layout stays stationary ---
     width, height = terminal_size()
     sb = cfg.sidebar
     use_sidebar = bool(sb["enabled"]) and kid_sysmon is not None
@@ -517,146 +1032,202 @@ def run_shell_session(cfg, tty_name: str) -> None:
     side_by_side = use_sidebar and width >= sb["min_width"]
     main_w = width - side_w - 1 if side_by_side else width
 
-    # Rows available for the main pane (below header, above footer)
-    # Header = IRONCORE LABS ASCII art; we reserve len(ascii_header) rows plus 1 blank line
-    header_row_count = len(cfg.ascii_header) + 1  # +1 for the separator/""
-    # Footer takes 1 row at the very bottom, plus we leave some blank space
-    # Prompt area is above the footer; compute shell output rows
-    shell_top_row = header_row_count  # first row after header/separator (0-indexed in the pane)
-    # The banner "NOTICE: ROOT TERMINAL (ACTIVE)" takes 1 row
-    shell_output_start = shell_top_row + 1  # first row for scroll-region output
-    shell_bottom_row = height - 2  # last row above the footer (footer is at height-1)
-    scroll_top = shell_output_start
-    scroll_bottom = shell_bottom_row
+    header_h = len(cfg.ascii_header)
+    # Pane rows (1-based screen rows): sep, welcome/clock, sep, banner, viewport...
+    viewport_top = header_h + 6
+    shell_rows = max(1, (height - 1) - viewport_top + 1)
 
-    # --- PIN already enrolled, but compute idle timeout ---
-    idle_timeout = cfg.rules["shell_idle_timeout_seconds"]
-    last_input_t = time.monotonic()
+    idle_timeout = int(cfg.rules["shell_idle_timeout_seconds"])
 
-    # --- Create PTY and spawn /bin/bash -l ---
-    master, slave = pty.openpty()
-    tty.setraw(slave)  # raw mode so we get immediate key events
-    proc = subprocess.Popen(
-        ["/bin/bash", "-l"],
-        stdin=slave,
-        stdout=slave,
-        stderr=slave,
-        close_fds=True,
-        start_new_session=True,
+    # --- Draw the fixed frame once (header, rule, banner, footer, sidebar) ---
+    _max_w = max((len(h) for h in cfg.ascii_header), default=0)
+    _pad_l = max(0, (width - _max_w) // 2)
+    header = [
+        f"\033[1;32m{(" " * _pad_l + h).ljust(width)}\033[0m" if h.strip() else " " * width
+        for h in cfg.ascii_header
+    ]
+    footer = f"\033[32m{_center(cfg.footer['text'] + f"  •  {VERSION}", width)}\033[0m"
+    sep = "\033[32m" + ("=" * main_w) + "\033[0m"
+    now_str = datetime.now(ZoneInfo(cfg.timezone)).strftime("%A, %b %d, %Y  |  %I:%M:%S %p %Z")
+    # During an active root shell session the "Welcome, <kids names>" line is
+    # suppressed so the kids' names are not on-screen while root is at the
+    # shell; the "Idle timeout: Ns" notice stays in the banner below. The
+    # welcome banner is restored by draw_screen() when the shell exits and
+    # the menu is redrawn.
+    welcome = ""
+    banner = _pad(
+        "\033[1;31mNOTICE: ROOT TERMINAL (ACTIVE)"
+        f"  Idle timeout: {idle_timeout}s\033[0m",
+        main_w,
     )
-    os.close(slave)  # close slave in parent; we read/master only
 
-    # --- Draw the shell screen: fixed header + banner + scroll region ---
-    # Draw header (IRONCORE LABS)
-    header_lines = cfg.ascii_header
-    # Draw banner
-    notice = f"\033[1;31mNOTICE: ROOT TERMINAL (ACTIVE)  Idle timeout: {idle_timeout}s\033[0m"
-    # Build the frame: header + banner + blank + shell output (with scroll region) + footer
-    # We'll write directly to stdout, using ANSI escapes to position things
+    if sidebar_lines is None:
+        sidebar_lines = []
+    sb_padded = [_pad(l, side_w) for l in sidebar_lines] if side_by_side else []
 
-    # Reset scroll region first (in case something was left over)
-    sys.stdout.write("\033[r")
+    pane_top = [sep, welcome, sep, banner]
+    pane_rows: list[str] = []
+    for i in range(4 + shell_rows):
+        left = pane_top[i] if i < 4 else " " * main_w
+        if side_by_side:
+            right = sb_padded[i] if i < len(sb_padded) else " " * side_w
+            pane_rows.append(_pad(left, main_w) + "│" + right)
+        else:
+            pane_rows.append(_pad(left, main_w))
 
-    # Write full-screen clear and home
-    sys.stdout.write("\033[?25l\033[2J\033[H")
-
-    # --- Draw the IRONCORE LABS header (full-width, unchanged) ---
-    _pad_l = max(0, (width - max((len(l) for l in header_lines), default=0)) // 2)
-    for h in header_lines:
-        linedata = (" " * _pad_l + h).ljust(width)
-        sys.stdout.write(f"\033[1;32m{linedata}\033[0m\n")
-    # Empty line after header
-    sys.stdout.write("\n")
-
-    # --- Draw the NOTICE banner ---
-    # Banner is centered, red-highlighted, spans the full width
-    banner_line = f"\033[1;31m{notice}\033[0m"
-    # Pad to full width if needed
-    bvis = len(re.sub(r"\x1b\[[0-9;]*[mK]", "", banner_line))
-    if bvis < width:
-        banner_line = banner_line + " " * (width - bvis)
-    sys.stdout.write(banner_line + "\n")
-
-    # --- Set ANSI scroll region to confine output to the left pane area ---
-    # Scroll region covers rows from shell_output_start to shell_bottom_row (1-indexed in ANSI)
-    # ANSI rows are 1-indexed, so add 1
-    if scroll_bottom >= scroll_top:
-        sys.stdout.write(f"\033[{scroll_top + 1};{scroll_bottom + 1}r")
+    blank = max(0, (height - 1) - header_h - 1 - len(pane_rows))
+    frame = header + [""] + pane_rows + [""] * blank + [footer]
+    if len(frame) <= height:
+        _buf = "\033[?25l\033[r\033[2J\033[H" + "".join(
+            f"\033[{_r};1H{_line}" for _r, _line in enumerate(frame, 1)
+        )
     else:
-        sys.stdout.write("\033[r")
+        _buf = "\033[?25l\033[r\033[2J\033[H" + "\n".join(frame)
+    _stdout_write(_buf)
 
-    # Move cursor to the first shell output row, first column
-    sys.stdout.write(f"\033[{shell_output_start + 1};1H")
-    sys.stdout.flush()
+    layout = (
+        {"sidebar_row": header_h + 2, "sidebar_col": main_w + 2, "side_w": side_w, "height": height}
+        if side_by_side else {"sidebar_row": 0, "sidebar_col": 0, "side_w": 0, "height": height}
+    )
+    vp = _ShellViewport(shell_rows, main_w, viewport_top, side_by_side)
 
-    # --- Buffer for accumulated shell output (to handle scroll region) ---
-    output_buf = ""
-
+    # --- Spawn /bin/bash -l on a PTY sized to the left pane ---
+    master = slave = -1
+    _shell_cmd = ["/bin/bash", "-l"]
+    _shell_cwd = "/tmp"
     try:
-        # --- Main loop: read from PTY and stdin, display/output accordingly ---
-        while True:
-            # Check idle timeout
-            if idle_timeout > 0 and (time.monotonic() - last_input_t) >= idle_timeout:
-                # Idle timeout expired — terminate shell gracefully
-                proc.terminate()
+        master, slave = pty.openpty()
+        try:
+            # struct winsize: rows, cols, then two pixel shorts (both zero).
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", shell_rows, main_w, 0, 0))
+        except OSError:
+            pass
+        import pwd as _pwd
+        _is_root = os.geteuid() == 0
+        try:
+            _cur_user = _pwd.getpwuid(os.geteuid()).pw_name
+        except KeyError:
+            _cur_user = ""
+        _use_sudo = (not _is_root) and (_cur_user == "greeter" or bool(os.environ.get("GREETD_SOCK")))
+        _shell_cmd = ["/usr/bin/sudo", "-n", "/bin/bash", "-l"] if _use_sudo else ["/bin/bash", "-l"]
+        _shell_cwd = "/root" if (_is_root and os.path.isdir("/root")) else "/tmp"
+        _shell_env = {**os.environ, "TERM": "linux", "HOME": "/root" if (_is_root or _use_sudo) else os.environ.get("HOME", "/tmp")}
+        proc = subprocess.Popen(
+            _shell_cmd,
+            cwd=_shell_cwd,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=_shell_env,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except Exception as _exc:
+        for _fd in (slave, master):
+            if _fd >= 0:
                 try:
-                    proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                log_session_event(cfg, "shell", "LOGOUT", target_user="root", reason="idle_timeout")
+                    os.close(_fd)
+                except OSError:
+                    pass
+        _msg = f"run_shell_session spawn error: {_exc!r} cmd={_shell_cmd} cwd={_shell_cwd}"
+        try:
+            subprocess.run(["logger", "-t", "kids-kiosk", _msg], check=False)
+        except Exception:
+            pass
+        try:
+            ensure_parent_dir(cfg.paths.log_file)
+            with open(cfg.paths.log_file, "a", encoding="utf-8") as _lf:
+                _lf.write(_msg + "\n")
+        except Exception:
+            pass
+        _stdout_write(f"\033[{viewport_top};1H\033[?25h\033[1;31m[shell error: {_exc}]\033[0m\n")
+        time.sleep(3.0)
+        return
+    os.close(slave)  # parent keeps the master only; the child holds the slave
+
+    # --- Pump loop: raw stdin -> PTY, PTY -> viewport grid -> fixed rows ---
+    stdin_fd = sys.stdin.fileno()
+    old_attrs = termios.tcgetattr(stdin_fd)
+    refresh_seconds = (
+        float(sb["refresh_seconds"])
+        if side_by_side and collector is not None and collector.enabled else 0.0
+    )
+    start_t = last_input_t = last_sidebar_t = time.monotonic()
+    exit_reason = ""
+    try:
+        # TCSANOW (not the setraw default TCSAFLUSH): keystrokes that arrived
+        # while the frame was being drawn / bash was spawning must NOT be
+        # discarded — they belong to the shell session.
+        tty.setraw(stdin_fd, termios.TCSANOW)
+        log_session_event(cfg, "shell", "LOGIN", target_user="root", tty_name=tty_name)
+        while True:
+            if idle_timeout > 0 and (time.monotonic() - last_input_t) >= idle_timeout:
+                exit_reason = "idle_timeout"
                 break
 
-            # Use select to wait for PTY output or stdin input
-            r, _, _ = select.select([master, sys.stdin], [], [], 0.1)
+            r, _, _ = select.select([master, stdin_fd], [], [], 0.2)
+
+            if stdin_fd in r:
+                try:
+                    data = os.read(stdin_fd, 4096)
+                except OSError:
+                    data = b""
+                if not data:
+                    exit_reason = "stdin_closed"
+                    break
+                last_input_t = time.monotonic()
+                try:
+                    os.write(master, data)
+                except OSError:
+                    exit_reason = "pty_write_error"
+                    break
 
             if master in r:
                 try:
-                    data = os.read(master, 4096)
+                    data = os.read(master, 65536)
                 except OSError:
+                    data = b""
+                if not data:
+                    # Child exited (typed `exit` / Ctrl+D) — back to the menu.
+                    exit_reason = exit_reason or "shell_exit"
                     break
-                if data:
-                    chunk = data.decode("utf-8", "replace")
-                    output_buf += chunk
-                    # Write buffered output to the PTY/terminal respecting scroll region
-                    # We write the visible portion; the scroll region ensures it stays confined
-                    visible = output_buf
-                    # Clamp columns: trim/expand to main_w width
-                    # For now, just write; the scroll region confines scrolling
-                    sys.stdout.write(visible)
-                    sys.stdout.flush()
-                    # Reset buffer (we've sent it to the output)
-                    output_buf = ""
-                    # Reset idle timer on any PTY output (optional; typically idle
-                    # means no keyboard input, but we'll keep it simple)
-                else:
-                    # EOF — shell process exited
-                    break
+                vp.feed(data)
+                vp.render(sys.stdout)
 
-            if sys.stdin in r:
-                # Read one character from stdin for idle timeout checking
-                ch = sys.stdin.read(1)
-                last_input_t = time.monotonic()  # reset timer on any input
-                # If we're at the start of a new read and get EOF/empty, check exit
-                if not ch:
-                    break
-                # Check for Ctrl+D (EOF) — already handled by above read returning empty
-                # We could also check for "exit" command, but the spec says exit/Ctrl+D
-                # just log LOGOUT and return to menu. The shell exit via `exit` or
-                # Ctrl+D will cause the process to terminate, which we detect above.
-
+            if refresh_seconds and collector is not None:
+                now_t = time.monotonic()
+                if now_t - last_sidebar_t >= refresh_seconds:
+                    last_sidebar_t = now_t
+                    collector.request(side_w)
+                    fresh = collector.take()
+                    if fresh:
+                        redraw_sidebar(layout, fresh)
+                        vp.show_cursor()
     finally:
-        # --- Cleanup: reset scroll region, redraw normal kiosk menu ---
-        # Reset the scroll region to full screen (or default)
-        sys.stdout.write("\033[r")
-        # Move cursor home and show cursor
-        sys.stdout.write("\033[?25h\033[H")
-        sys.stdout.flush()
-        # Wait for the subprocess to fully exit
+        # Restore the real console, reap the child, and log the session out.
+        termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_attrs)
+        if proc.poll() is None:
+            try:
+                os.kill(proc.pid, signal.SIGHUP)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
         try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-
+            os.close(master)
+        except OSError:
+            pass
+        _stdout_write("\033[r\033[?25h")
+        log_session_event(
+            cfg, "shell", "LOGOUT", target_user="root", tty_name=tty_name,
+            duration_sec=time.monotonic() - start_t, reason=exit_reason,
+        )
 
 def run(cfg) -> None:
     tty_dev = os.ttyname(sys.stdin.fileno()) if sys.stdin.isatty() else "/dev/tty1"
@@ -679,7 +1250,8 @@ def run(cfg) -> None:
         selected_idx = 0
 
         sidebar_lines = collector.collect_now(side_w)
-        layout = draw_screen(cfg, quote, notes, sidebar_lines, selected_idx)
+        logged_in_users = graphical_logged_in_users()
+        layout = draw_screen(cfg, quote, notes, sidebar_lines, selected_idx, logged_in_users)
         last_sidebar_t = time.monotonic()
         last_size = (layout["width"], layout["height"])
 
@@ -687,11 +1259,11 @@ def run(cfg) -> None:
             ch = read_key(timeout=1.0).lower()
             if ch in ("up", "k"):
                 selected_idx = (selected_idx - 1) % len(menu_keys)
-                layout = draw_screen(cfg, quote, notes, sidebar_lines, selected_idx)
+                layout = draw_screen(cfg, quote, notes, sidebar_lines, selected_idx, logged_in_users)
                 continue
             if ch in ("down", "j"):
                 selected_idx = (selected_idx + 1) % len(menu_keys)
-                layout = draw_screen(cfg, quote, notes, sidebar_lines, selected_idx)
+                layout = draw_screen(cfg, quote, notes, sidebar_lines, selected_idx, logged_in_users)
                 continue
             if ch in ("\r", "\n", " "):
                 ch = menu_keys[selected_idx]
@@ -705,19 +1277,21 @@ def run(cfg) -> None:
                 notes = new_notes
                 last_quote_t = now_t
                 sidebar_lines = collector.take() or sidebar_lines
-                layout = draw_screen(cfg, quote, notes, sidebar_lines, selected_idx)
+                logged_in_users = graphical_logged_in_users()
+                layout = draw_screen(cfg, quote, notes, sidebar_lines, selected_idx, logged_in_users)
             else:
                 now_str = datetime.now(tz).strftime("%A, %b %d, %Y  |  %I:%M:%S %p %Z")
-                sys.stdout.write(
-                    f"\033[?25l\033[{layout['clock_row']};{layout['clock_col']}H{now_str}\033[?25h"
+                _stdout_write(
+                    f"\033[?25l\033[{layout['clock_row']};{layout['clock_col']}H{now_str}"
+                    f"\033[{layout['prompt_row']};{layout.get('prompt_col', 1)}H\033[?25h"
                 )
-                sys.stdout.flush()
 
             # System-monitor sidebar: periodic background refresh + in-place redraw.
             if collector.enabled:
                 if now_t - last_sidebar_t >= cfg.sidebar["refresh_seconds"]:
                     collector.request(side_w)
                     last_sidebar_t = now_t
+                    logged_in_users = graphical_logged_in_users()
                 fresh = collector.take()
                 if fresh:
                     sidebar_lines = fresh
@@ -731,13 +1305,23 @@ def run(cfg) -> None:
                 collector.request(side_w)
                 last_sidebar_t = now_t
                 sidebar_lines = collector.take() or sidebar_lines
-                layout = draw_screen(cfg, quote, notes, sidebar_lines, selected_idx)
+                layout = draw_screen(cfg, quote, notes, sidebar_lines, selected_idx, logged_in_users)
 
         print("")
         if ch in profiles_by_key:
             profile = profiles_by_key[ch]
             who = profile.display_name
             if not verify_or_enroll_pin(cfg, who):
+                continue
+
+            # Multi-user resume: if the user already has a live graphical
+            # session, switch straight into it instead of starting a new one.
+            existing = graphical_session_for_user(profile.target_user)
+            if existing:
+                sid, vtnr = existing
+                subprocess.run(["loginctl", "unlock-session", sid], check=False)
+                subprocess.run(["loginctl", "activate", sid], check=False)
+                subprocess.run(["chvt", str(vtnr)], check=False)
                 continue
 
             if not profile.is_admin:
@@ -764,22 +1348,46 @@ def run(cfg) -> None:
                     save_json(cfg.paths.notes_file, notes)
                     print("\nMarked as read! Thanks!")
 
-            print(f"\nHey {who}! Loading {profile.target_user} GNOME Desktop directly (zero GDM)...")
             subprocess.run(["logger", "-t", "kids-kiosk", f"Direct GNOME started by {who} ({profile.target_user}) on {tty_name}"], check=False)
             _t0 = time.monotonic()
             log_session_event(cfg, who, "LOGIN", target_user=profile.target_user, tty_name=tty_name)
             try:
                 _launch_env = {**os.environ, "KIDS_KIOSK_CONFIG": str(cfg.source_path)} if getattr(cfg, "source_path", None) else None
-                subprocess.run([cfg.rules["launcher"], profile.target_user, tty_dev], env=_launch_env, check=False)
+                # Native greetd Wayland session: zero greeter-flash, greetd
+                # drops privileges to target_user via PAM and runs gnome-session.
+                # Falls back to the launcher when GREETD_SOCK is unset (tests /
+                # standalone CLI) or when greetd rejects the session.
+                try:
+                    greetd_login(
+                        profile.target_user,
+                        ["gnome-session"],
+                        [
+                            "XDG_SESSION_TYPE=wayland",
+                            "XDG_CURRENT_DESKTOP=GNOME",
+                            "DESKTOP_SESSION=gnome",
+                            "XDG_SEAT_PATH=/org/freedesktop/DisplayManager/Seat0",
+                        ],
+                    )
+                except Exception:
+                    subprocess.run(
+                        [cfg.rules["launcher"], profile.target_user, tty_dev],
+                        env=_launch_env, check=False,
+                    )
             finally:
                 log_session_event(cfg, who, "LOGOUT", target_user=profile.target_user, tty_name=tty_name, duration_sec=time.monotonic() - _t0)
         elif cfg.rules["allow_shell_login"] and ch == cfg.rules["shell_login_key"]:
-            # New embedded shell instead of os.execv
-            run_shell_session(cfg, tty_name)
+            # Embedded PIN-gated root shell pane (instead of os.execv)
+            try:
+                run_shell_session(cfg, tty_name, collector=collector, sidebar_lines=sidebar_lines)
+            except Exception as _shell_exc:
+                _msg = f"run_shell_session error: {_shell_exc!r}"
+                subprocess.run(["logger", "-t", "kids-kiosk", _msg], check=False)
+                _stdout_write(f"\033[r\033[?25h\n[{_msg}]\n")
+                time.sleep(2.5)
         elif ch == cfg.rules["quote_key"]:
             quote = pick_quote(cfg)
             sidebar_lines = collector.take() or sidebar_lines
-            layout = draw_screen(cfg, quote, notes, sidebar_lines, selected_idx)
+            layout = draw_screen(cfg, quote, notes, sidebar_lines, selected_idx, logged_in_users)
 
 
 if __name__ == "__main__":

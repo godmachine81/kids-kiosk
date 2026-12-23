@@ -1,46 +1,122 @@
 #!/usr/bin/env bash
-echo "[$(date -Is)] gdm-idle-reaper (multi-session + switch-user bounce) started" >> /var/log/kids-kiosk.log
+# gdm-idle-reaper — GDM greeter interceptor for the kids-kiosk tty1 console.
+#
+# Runs as a transient unit from gdm.service's ExecStartPost drop-in
+# (/etc/systemd/system/gdm.service.d/auto-reap.conf). While gdm.service is
+# active it:
+#
+#   1. Intercepts ANY greeter session (Class=greeter or Name=gdm*) — e.g. the
+#      session GNOME spawns when someone clicks "Switch User" — by resetting
+#      AutomaticLoginEnable=False, terminating the greeter session(s), and
+#      cleaning up leftover gdm-wayland-session greeter processes.
+#   2. Makes sure kids-kiosk.service owns tty1 (starts it only when inactive —
+#      a running kiosk screen is never killed) and re-asserts `chvt 1` in a
+#      short retry loop so GDM cannot steal the VT back.
+#   3. Keeps existing user graphical sessions ALIVE, so re-selecting that user
+#      in kids-kiosk resumes the session via gnome-kiosk-launch
+#      (existing_sid + chvt "$existing_vt").
+#   4. When every graphical user session has logged out (user_sessions == 0
+#      after saw_user == 1), stops gdm.service, ensures kids-kiosk.service is
+#      active on tty1, and switches back with chvt 1.
+set -u
+
+LOG_FILE="${GDM_REAPER_LOG:-/var/log/kids-kiosk.log}"
+log() { echo "[$(date -Is)] $*" >> "$LOG_FILE" 2>/dev/null || true; }
+
+log "gdm-idle-reaper (Class=greeter interceptor) started"
 saw_user=0
-last_gdm_sid=""
+reaper_start=$(date +%s)
+GRACE_SECONDS="${GDM_REAPER_GRACE_SECONDS:-6}"
+
+# Reset autologin so GDM cannot grab tty1 back on its own.
+disable_autologin() {
+  sed -i 's/AutomaticLoginEnable=True/AutomaticLoginEnable=False/' /etc/gdm/custom.conf 2>/dev/null || true
+}
+
+# Ensure the kiosk owns tty1 without disturbing a running kiosk screen.
+bounce_to_tty1() {
+  disable_autologin
+  systemctl is-active --quiet kids-kiosk.service || systemctl start kids-kiosk.service
+  chvt 1 2>/dev/null || true
+  # Verify VT ownership; if GDM re-asserts its VT, pull it back immediately.
+  # Up to 10 checks at 0.15s so GDM cannot re-claim the foreground VT.
+  local i cur
+  for i in $(seq 1 10); do
+    cur=$(fgconsole 2>/dev/null || echo 1)
+    [ "$cur" = "1" ] && break
+    chvt 1 2>/dev/null || true
+    sleep 0.15
+  done
+}
 
 while systemctl is-active --quiet gdm.service; do
   user_sessions=0
-  gdm_sid=""
+  greeter_sids=()
+  now=$(date +%s)
+  in_grace=$(( now - reaper_start < GRACE_SECONDS ))
 
   while read -r sid; do
     [ -z "$sid" ] && continue
-    info=$(loginctl show-session "$sid" -p Type -p State -p Name -p VTNr 2>/dev/null | tr '
-' ' ')
+    info=$(loginctl show-session "$sid" -p Type -p State -p Name -p Class -p LockedHint -p VTNr 2>/dev/null | tr '\n' ' ')
     case "$info" in
+      *"Class=greeter"*|*"Name=gdm"*)
+        greeter_sids+=("$sid")
+        ;;
       *"Type=wayland"*|*"Type=x11"*)
-        if echo "$info" | grep -q "Name=gdm"; then
-          if echo "$info" | grep -q "State=active"; then
-            gdm_sid="$sid"
-          fi
-        else
-          user_sessions=$((user_sessions + 1))
-        fi
+        user_sessions=$((user_sessions + 1))
         ;;
     esac
   done < <(loginctl list-sessions --no-legend | awk '{print $1}')
 
+  # Determine whether the foreground VT is an unlocked, active user session.
+  fg_vt=$(fgconsole 2>/dev/null || echo 1)
+  fg_is_active_user=0
+  while read -r sid; do
+    [ -z "$sid" ] && continue
+    finfo=$(loginctl show-session "$sid" -p Type -p State -p Name -p Class -p LockedHint -p VTNr 2>/dev/null | tr '\n' ' ')
+    case "$finfo" in
+      *"VTNr=$fg_vt"*)
+        case "$finfo" in
+          *"Class=greeter"*|*"Name=gdm"*) ;;
+          *"State=active"*) fg_is_active_user=1 ;;
+        esac
+        ;;
+    esac
+  done < <(loginctl list-sessions --no-legend | awk '{print $1}')
+
+  # ── Switch User / greeter interception ─────────────────────────────────
+  # Intercept whenever a greeter is present, OR the foreground VT is not tty1
+  # and is not an unlocked active user session (GNOME "Switch User" lands a
+  # Class=greeter session on tty2/tty3 and locks the user's session).
+  if [ "${#greeter_sids[@]}" -gt 0 ] || { [ "$user_sessions" -gt 0 ] && [ "$fg_vt" != "1" ] && [ "$fg_is_active_user" -eq 0 ]; }; then
+    log "GDM greeter session(s) detected (${greeter_sids[*]}) -> terminating greeter & returning tty1 to kids-kiosk"
+    for gsid in "${greeter_sids[@]}"; do
+      loginctl terminate-session "$gsid" 2>/dev/null || true
+    done
+    # Clean up leftover greeter compositor processes that might reclaim the VT
+    # (user sessions never run gdm-wayland-session, so they are untouched).
+    pkill -f gdm-wayland-session 2>/dev/null || true
+    bounce_to_tty1
+    sleep 0.3
+    continue
+  fi
+
   if [ "$user_sessions" -gt 0 ]; then
     saw_user=1
-    # If GDM greeter became active while a user is already logged in (Switch User clicked), bounce back to tty1 kiosk!
-    if [ -n "$gdm_sid" ] && [ "$gdm_sid" != "$last_gdm_sid" ]; then
-      last_gdm_sid="$gdm_sid"
-      sleep 0.5
-      sed -i 's/AutomaticLoginEnable=True/AutomaticLoginEnable=False/' /etc/gdm/custom.conf 2>/dev/null || true
-      systemctl restart kids-kiosk.service
-      chvt 1 2>/dev/null || true
-    fi
   elif [ "$saw_user" -eq 1 ]; then
-    echo "[$(date -Is)] All graphical users logged out -> stopping GDM and returning tty1 to kids-kiosk" >> /var/log/kids-kiosk.log
-    sed -i 's/AutomaticLoginEnable=True/AutomaticLoginEnable=False/' /etc/gdm/custom.conf 2>/dev/null || true
+    if [ "$in_grace" -eq 1 ]; then
+      # Newly started gdm.service is still spawning the autologin/Wayland
+      # session; do not mistake user_sessions==0 for "everyone logged out".
+      sleep 0.3
+      continue
+    fi
+    # ── Normal logout path: no graphical user sessions remain ──────────────
+    log "All graphical users logged out -> stopping GDM and returning tty1 to kids-kiosk"
+    disable_autologin
     systemctl stop gdm.service
-    systemctl restart kids-kiosk.service
+    systemctl is-active --quiet kids-kiosk.service || systemctl start kids-kiosk.service
     chvt 1 2>/dev/null || true
     exit 0
   fi
-  sleep 1
+  sleep 0.3
 done

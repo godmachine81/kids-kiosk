@@ -14,15 +14,20 @@ Run from the repo root:
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
+import socket
 import pty
 import re
 import select
 import shutil
+import struct
 import subprocess
 import sys
+import termios
+import threading
 import time
 import tty
 import unittest
@@ -119,6 +124,40 @@ def config_path(env: Path) -> str:
     return str(env / "config.json")
 
 
+def write_loginctl_stub(env: Path, sessions: dict[str, str]) -> None:
+    """Install a fake ``loginctl`` in ``env/bin`` serving session files.
+
+    ``sessions`` maps session id -> show-session property file contents. The
+    stub handles ``list-sessions --no-legend`` and ``show-session <sid>`` so
+    ``kids-kiosk-ui`` can query graphical sessions without touching real GDM.
+    """
+    sessions_dir = env / "sessions"
+    sessions_dir.mkdir(exist_ok=True)
+    for sid, content in sessions.items():
+        (sessions_dir / sid).write_text(content)
+    loginctl = env / "bin" / "loginctl"
+    loginctl.write_text(
+        "#!/usr/bin/env bash\n"
+        'script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
+        'env_dir="$(cd "$script_dir/.." && pwd)"\n'
+        'dir="$env_dir/sessions"\n'
+        "cmd=\"${1:-}\"; shift\n"
+        "case \"$cmd\" in\n"
+        "  list-sessions)\n"
+        "    for f in \"$dir\"/*; do\n"
+        "      [ -e \"$f\" ] || continue\n"
+        "      basename \"$f\"\n"
+        "    done\n"
+        "    ;;\n"
+        "  show-session)\n"
+        "    cat \"$dir/$1\" 2>/dev/null\n"
+        "    ;;\n"
+        "esac\n"
+        "exit 0\n"
+    )
+    loginctl.chmod(0o755)
+
+
 def run_script(script: str, args: list[str], *, config: str | None = None,
                use_env_var: bool = False, env_dir: Path | None = None) -> subprocess.CompletedProcess:
     cmd = [sys.executable, str(REPO / script)]
@@ -144,8 +183,13 @@ class PtySession:
     the line discipline's canonical buffer until a newline arrived.
     """
 
-    def __init__(self, argv: list[str], env: dict | None = None):
+    def __init__(self, argv: list[str], env: dict | None = None,
+                 cols: int | None = None, rows: int | None = None):
         self.master, slave = pty.openpty()
+        if cols and rows:
+            # Pin the pty geometry so pane-layout assertions are deterministic.
+            fcntl.ioctl(self.master, termios.TIOCSWINSZ,
+                        struct.pack("HHHH", rows, cols, 0, 0))
         tty.setraw(slave)
         self.proc = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave,
                                      env=env, close_fds=True, start_new_session=True)
@@ -207,7 +251,8 @@ class PtySession:
         return False
 
 
-def launch_ui(env: Path, *, config: str | None = None, env_config: str | None = None, cols: int = 80, rows: int = 40) -> PtySession:
+def launch_ui(env: Path, *, config: str | None = None, env_config: str | None = None,
+              cols: int | None = None, rows: int | None = None) -> PtySession:
     argv = [sys.executable, str(REPO / "kids-kiosk-ui")]
     if config is not None:
         argv += ["--config", config]
@@ -215,7 +260,23 @@ def launch_ui(env: Path, *, config: str | None = None, env_config: str | None = 
     e["PATH"] = f"{env / 'bin'}:{e.get('PATH', '')}"
     if env_config is not None:
         e["KIDS_KIOSK_CONFIG"] = env_config
-    return PtySession(argv, env=e)
+    return PtySession(argv, env=e, cols=cols, rows=rows)
+
+
+def wait_for_launcher_call(env: Path, target_user: str) -> None:
+    """Wait for the stub launcher to record a call for *target_user*.
+
+    Desktop launches are now silent (zero on-screen text between PIN
+    verification and the launcher), so tests synchronize on the stub
+    launcher's call log instead of a "Loading ..." line.
+    """
+    log_file = env / "launcher-calls.log"
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if log_file.exists() and target_user in log_file.read_text():
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"launcher was not invoked for {target_user}")
 
 
 # ---------------------------------------------------------------------------
@@ -869,23 +930,18 @@ class TestUiE2E(unittest.TestCase):
             self.assertTrue(ui.read_until("Type your PIN one more time"))
             ui.send("4321\r")
             self.assertTrue(ui.read_until("Your PIN is saved"))
-            self.assertTrue(ui.read_until("Loading testkids GNOME Desktop"))
+            # Desktop launch is now silent: synchronize on the stub launcher's
+            # call log instead of on-screen "Loading ..." text.
+            wait_for_launcher_call(env, "testkids")
             ui.drain()
             ui.send("9")
             self.assertTrue(ui.read_until("Set up your secret 4-digit PIN"))
             ui.send("5678\r")
             self.assertTrue(ui.read_until("Type your PIN one more time"))
             ui.send("5678\r")
-            self.assertTrue(ui.read_until("Loading testparent GNOME Desktop"))
-            # The desktop launcher runs as a subprocess of the UI *after* the
-            # "Loading ..." line prints. Wait for it to log its call before we
-            # tear the UI down, or the entry may still be in flight.
-            log_file = env / "launcher-calls.log"
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
-                if log_file.exists() and "testparent" in log_file.read_text():
-                    break
-                time.sleep(0.05)
+            # Desktop launch is now silent: synchronize on the stub launcher's
+            # call log instead of on-screen "Loading ..." text.
+            wait_for_launcher_call(env, "testparent")
 
         pins = json.loads((env / "state" / "pins.json").read_text())
         self.assertEqual(pins["Testkid"], hashlib.sha256(b"Testkid:4321").hexdigest())
@@ -918,7 +974,9 @@ class TestUiE2E(unittest.TestCase):
             ui.send("1")
             self.assertTrue(ui.read_until("Enter Testkid's PIN"))
             ui.send("4321\r")
-            self.assertTrue(ui.read_until("Loading testkids GNOME Desktop"))
+            # Desktop launch is now silent: synchronize on the stub launcher's
+            # call log instead of on-screen "Loading ..." text.
+            wait_for_launcher_call(env, "testkids")
 
     def test_note_read_receipt_flow(self):
         env = make_env("ui-note")
@@ -944,7 +1002,9 @@ class TestUiE2E(unittest.TestCase):
             self.assertTrue(ui.read_until("Please tidy your room"))
             ui.send("y")
             self.assertTrue(ui.read_until("Marked as read!"))
-            self.assertTrue(ui.read_until("Loading testkids GNOME Desktop"))
+            # Desktop launch is now silent: synchronize on the stub launcher's
+            # call log instead of on-screen "Loading ..." text.
+            wait_for_launcher_call(env, "testkids")
 
             # Admin login: no note prompt for the admin profile.
             ui.drain()
@@ -953,7 +1013,9 @@ class TestUiE2E(unittest.TestCase):
             ui.send("5678\r")
             self.assertTrue(ui.read_until("Type your PIN one more time"))
             ui.send("5678\r")
-            self.assertTrue(ui.read_until("Loading testparent GNOME Desktop"))
+            # Desktop launch is now silent: synchronize on the stub launcher's
+            # call log instead of on-screen "Loading ..." text.
+            wait_for_launcher_call(env, "testparent")
             self.assertNotIn("MESSAGE / CHORE", strip_ansi(ui.buf))
 
         notes = json.loads((env / "state" / "notes.json").read_text())
@@ -989,6 +1051,209 @@ class TestUiE2E(unittest.TestCase):
         # ...and --config beats a bogus env var.
         with launch_ui(env, config=config_path(env), env_config=str(SCRATCH / "bogus.json")) as ui:
             self.assertTrue(ui.read_until("Who is logging in?"))
+
+
+# ---------------------------------------------------------------------------
+# (logged in) label + footer version rendering
+# ---------------------------------------------------------------------------
+
+class TestLoggedInLabelAndFooter(unittest.TestCase):
+    """The kiosk menu appends `` (logged in)`` to profiles whose target_user has
+    an active graphical session, and the footer shows the running version tag
+    while preserving the green attribution footer and IRONCORE LABS header."""
+
+    def test_logged_in_label_shown_for_active_session(self):
+        env = make_env("ui-loggedin")
+        # testkids has an active graphical session; testparent does not.
+        write_loginctl_stub(env, {
+            "5": "Type=wayland\nName=testkids\nClass=user\nState=active\nLockedHint=no\nVTNr=1\n",
+        })
+        with launch_ui(env, config=config_path(env), cols=140, rows=40) as ui:
+            self.assertTrue(ui.read_until("Who is logging in?"))
+            screen = strip_ansi(ui.buf)
+            self.assertIn("[1] Testkid (logged in)", screen)
+            self.assertIn("[9] Testadmin", screen)
+            self.assertNotIn("Testadmin (logged in)", screen)
+
+    def test_no_logged_in_label_when_no_graphical_session(self):
+        env = make_env("ui-notloggedin")
+        # No graphical sessions at all.
+        write_loginctl_stub(env, {})
+        with launch_ui(env, config=config_path(env), cols=140, rows=40) as ui:
+            self.assertTrue(ui.read_until("Who is logging in?"))
+            screen = strip_ansi(ui.buf)
+            self.assertIn("[1] Testkid", screen)
+            self.assertIn("[9] Testadmin", screen)
+            self.assertNotIn("(logged in)", screen)
+
+    def test_footer_version_string_preserves_header_and_attribution(self):
+        env = make_env("ui-footer")
+        with launch_ui(env, config=config_path(env), cols=200, rows=40) as ui:
+            # Wait for the version tag in the footer (full frame incl. bottom
+            # row) rather than the mid-screen menu line.
+            self.assertTrue(ui.read_until("v1.2.4"), "footer version tag never rendered")
+            screen = strip_ansi(ui.buf)
+            # IRONCORE LABS ASCII header preserved.
+            self.assertIn("I R O N C O R E", screen)
+            # Green attribution footer preserved.
+            self.assertIn("IRONCore Labs", screen)
+            # Running version tag appended to the footer.
+            self.assertIn("v1.2.4", screen)
+            self.assertIn("•", screen)
+
+
+# ---------------------------------------------------------------------------
+# greetd native IPC (GREETD_SOCK)
+# ---------------------------------------------------------------------------
+
+def load_kids_kiosk_ui():
+    """Import the hyphenated kids-kiosk-ui script as a module so its greetd
+    helpers (greetd_login, graphical_session_for_user) can be unit-tested
+    directly without launching the full TUI."""
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("kids_kiosk_ui", str(REPO / "kids-kiosk-ui"))
+    spec = importlib.util.spec_from_loader("kids_kiosk_ui", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class TestGreetdIPC(unittest.TestCase):
+    """greetd native IPC over GREETD_SOCK: framing, auth, cancel, resume."""
+
+    def _frame(self, obj: dict) -> bytes:
+        data = json.dumps(obj).encode("utf-8")
+        return struct.pack("=I", len(data)) + data
+
+    def _mock_greetd_server(self, script: list[tuple[dict, dict | None]]) -> str:
+        """Bind an AF_UNIX socket and run a mock greetd following *script*.
+
+        Each entry is (expect_receive, send_response). Returns socket path.
+        """
+        path = str(SCRATCH / f"greetd-{os.getpid()}-{time.time_ns()}.sock")
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        listener.bind(path)
+        listener.listen(1)
+        os.chmod(path, 0o777)
+
+        def serve():
+            conn, _ = listener.accept()
+            listener.close()
+            with conn:
+                for expect, respond in script:
+                    hdr = b""
+                    while len(hdr) < 4:
+                        chunk = conn.recv(4 - len(hdr))
+                        if not chunk:
+                            return
+                        hdr += chunk
+                    (length,) = struct.unpack("=I", hdr)
+                    buf = b""
+                    while len(buf) < length:
+                        chunk = conn.recv(length - len(buf))
+                        if not chunk:
+                            return
+                        buf += chunk
+                    got = json.loads(buf.decode("utf-8"))
+                    self.assertEqual(got, expect, f"expected {expect!r}, got {got!r}")
+                    if respond is not None:
+                        conn.sendall(self._frame(respond))
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        return path
+
+    def test_greetd_login_create_session_auth_start_session(self):
+        kids_ui = load_kids_kiosk_ui()
+        path = self._mock_greetd_server([
+            ({"type": "create_session", "username": "kids"},
+             {"type": "auth_message", "auth_message_type": "secret",
+              "prompt": "Password:"}),
+            ({"type": "post_auth_message_response", "response": ""},
+             {"type": "success"}),
+            ({"type": "start_session", "cmd": ["gnome-session"],
+              "env": ["XDG_SESSION_TYPE=wayland", "XDG_CURRENT_DESKTOP=GNOME",
+                      "DESKTOP_SESSION=gnome"]},
+             {"type": "success"}),
+        ])
+        old = os.environ.get("GREETD_SOCK")
+        os.environ["GREETD_SOCK"] = path
+        try:
+            with unittest.mock.patch.object(os, "_exit") as mock_exit:
+                kids_ui.greetd_login("kids", ["gnome-session"],
+                                     ["XDG_SESSION_TYPE=wayland",
+                                      "XDG_CURRENT_DESKTOP=GNOME",
+                                      "DESKTOP_SESSION=gnome"])
+                mock_exit.assert_called_once_with(0)
+        finally:
+            if old is None:
+                os.environ.pop("GREETD_SOCK", None)
+            else:
+                os.environ["GREETD_SOCK"] = old
+
+    def test_greetd_login_error_sends_cancel_and_raises(self):
+        kids_ui = load_kids_kiosk_ui()
+        path = self._mock_greetd_server([
+            ({"type": "create_session", "username": "kids"},
+             {"type": "error", "message": "no such user"}),
+            ({"type": "cancel_session"}, None),
+        ])
+        old = os.environ.get("GREETD_SOCK")
+        os.environ["GREETD_SOCK"] = path
+        try:
+            with self.assertRaises(RuntimeError):
+                kids_ui.greetd_login("kids", ["gnome-session"], [])
+        finally:
+            if old is None:
+                os.environ.pop("GREETD_SOCK", None)
+            else:
+                os.environ["GREETD_SOCK"] = old
+
+    def test_greetd_login_without_sock_raises(self):
+        kids_ui = load_kids_kiosk_ui()
+        old = os.environ.get("GREETD_SOCK")
+        os.environ.pop("GREETD_SOCK", None)
+        try:
+            with self.assertRaises(RuntimeError):
+                kids_ui.greetd_login("kids", ["gnome-session"], [])
+        finally:
+            if old is None:
+                os.environ.pop("GREETD_SOCK", None)
+            else:
+                os.environ["GREETD_SOCK"] = old
+
+    def test_graphical_session_for_user_returns_existing(self):
+        kids_ui = load_kids_kiosk_ui()
+        sessions = {"7": "Type=wayland\nName=kids\nClass=user\nState=active\nVTNr=2\n"}
+
+        def fake_run(cmd, **kwargs):
+            class R:
+                stdout = ""
+            if cmd[0] == "loginctl" and cmd[1] == "list-sessions":
+                R.stdout = "\n".join(sessions) + "\n"
+            elif cmd[0] == "loginctl" and cmd[1] == "show-session":
+                R.stdout = sessions.get(cmd[2], "")
+            return R()
+
+        with mock.patch.object(kids_ui.subprocess, "run", side_effect=fake_run):
+            result = kids_ui.graphical_session_for_user("kids")
+        self.assertEqual(result, ("7", "2"))
+
+    def test_graphical_session_for_user_none_when_missing(self):
+        kids_ui = load_kids_kiosk_ui()
+
+        def fake_run(cmd, **kwargs):
+            class R:
+                stdout = ""
+            return R()
+
+        with mock.patch.object(kids_ui.subprocess, "run", side_effect=fake_run):
+            self.assertIsNone(kids_ui.graphical_session_for_user("kids"))
 
 
 # ---------------------------------------------------------------------------
@@ -1040,6 +1305,115 @@ class TestGnomeKioskLaunchCheck(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# gnome-kiosk-launch launch mode (autologin + GDM restart vs transient display)
+# ---------------------------------------------------------------------------
+
+class TestGnomeKioskLaunch(unittest.TestCase):
+    """gnome-kiosk-launch launch mode.
+
+    Stubs loginctl/systemctl/gdbus/chvt so no real GDM is touched and
+    /etc/gdm/custom.conf is never written (GDM_CUSTOM_CONF points at a
+    scratch file).
+    """
+
+    def _stub_dir(self, name: str) -> Path:
+        d = SCRATCH / name
+        if d.exists():
+            shutil.rmtree(d)
+        (d / "bin").mkdir(parents=True)
+        (d / "sessions").mkdir()
+        return d
+
+    def _write_stubs(self, d: Path, *, extra_session: bool = False) -> None:
+        bin_dir = d / "bin"
+        (bin_dir / "loginctl").write_text("""#!/usr/bin/env bash
+dir="$LAUNCH_TEST_DIR"
+cmd="${1:-}"; shift
+case "$cmd" in
+  list-sessions)
+    for f in "$dir"/sessions/*; do
+      [ -e "$f" ] || continue
+      basename "$f"
+    done
+    ;;
+  show-session)
+    cat "$dir/sessions/$1" 2>/dev/null
+    ;;
+esac
+exit 0
+""")
+        (bin_dir / "systemctl").write_text("""#!/usr/bin/env bash
+dir="$LAUNCH_TEST_DIR"
+cmd="${1:-}"; shift
+svc=""
+for a in "$@"; do
+  case "$a" in --*) ;; *) svc="$a"; break ;; esac
+done
+case "$cmd" in
+  restart|start)
+    echo "systemctl $cmd $svc" >> "$dir/calls.log"
+    ;;
+esac
+exit 0
+""")
+        (bin_dir / "gdbus").write_text("""#!/usr/bin/env bash
+echo "gdbus $*" >> "$LAUNCH_TEST_DIR/calls.log"
+exit 0
+""")
+        (bin_dir / "chvt").write_text("""#!/usr/bin/env bash
+echo "chvt $*" >> "$LAUNCH_TEST_DIR/calls.log"
+exit 0
+""")
+        if extra_session:
+            # Another family member already logged in on a graphical VT.
+            (d / "sessions" / "9").write_text(
+                "Type=wayland\nName=otheruser\nClass=user\nState=active\n")
+        for stub in bin_dir.iterdir():
+            stub.chmod(0o755)
+
+    def _run_launch(self, d: Path, target_user: str, config: str) -> subprocess.CompletedProcess:
+        e = os.environ.copy()
+        e["LAUNCH_TEST_DIR"] = str(d)
+        e["KIDS_KIOSK_CONFIG"] = config
+        e["GDM_CUSTOM_CONF"] = str(d / "custom.conf")
+        e["PATH"] = f"{d / 'bin'}:{e.get('PATH', '')}"
+        return subprocess.run(
+            ["bash", str(REPO / "gnome-kiosk-launch"), target_user],
+            capture_output=True, text=True, env=e, timeout=30)
+
+    def _calls(self, d: Path) -> str:
+        p = d / "calls.log"
+        return p.read_text() if p.exists() else ""
+
+    def test_user_sessions_zero_restarts_gdm(self):
+        d = self._stub_dir("launch-zero")
+        self._write_stubs(d)
+        env = make_env("launch-zero-cfg")
+        r = self._run_launch(d, "testkids", config_path(env))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        conf = (d / "custom.conf").read_text()
+        self.assertIn("AutomaticLoginEnable=True", conf)
+        self.assertIn("AutomaticLogin=testkids", conf)
+        self.assertIn("DefaultSession=gnome.desktop", conf)
+        calls = self._calls(d)
+        self.assertIn("systemctl restart gdm.service", calls)
+        self.assertNotIn("gdbus", calls)
+
+    def test_user_sessions_gt_zero_uses_transient_display(self):
+        d = self._stub_dir("launch-nonzero")
+        self._write_stubs(d, extra_session=True)
+        env = make_env("launch-nonzero-cfg")
+        r = self._run_launch(d, "testkids", config_path(env))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        conf = (d / "custom.conf").read_text()
+        self.assertIn("AutomaticLogin=testkids", conf)
+        calls = self._calls(d)
+        self.assertIn("gdbus", calls)
+        self.assertIn("CreateTransientDisplay", calls)
+        self.assertNotIn("systemctl restart gdm.service", calls)
+
+
+# ---------------------------------------------------------------------------
 # Repo hygiene: no family data, gitignore covers real state
 # ---------------------------------------------------------------------------
 
@@ -1087,10 +1461,11 @@ class TestRepoHygiene(unittest.TestCase):
             ui.send("4321\r")
             self.assertTrue(ui.read_until("Type your PIN one more time"))
             ui.send("4321\r")
-            self.assertTrue(ui.read_until("Loading testkids GNOME Desktop"))
+            # Desktop launch is now silent: synchronize on the stub launcher's
+            # call log instead of on-screen "Loading ..." text.
+            wait_for_launcher_call(env, "testkids")
             # The LOGIN/LOGOUT entries are written around the launcher
-            # subprocess, which runs *after* the "Loading ..." line prints.
-            # Wait for LOGOUT to land before tearing the UI down.
+            # subprocess. Wait for LOGOUT to land before tearing the UI down.
             log_dir = env / "state/logs"
             master_file = log_dir / "session.log"
             user_file = log_dir / "testkid.log"
@@ -1184,6 +1559,385 @@ class TestShellLogin(unittest.TestCase):
         # Rules should still be configured
         self.assertTrue(self.cfg.rules["shell_pin_required"])
         self.assertEqual(self.cfg.rules["shell_idle_timeout_seconds"], 180)
+
+
+class TestShellSessionPty(unittest.TestCase):
+    """Real-PTY tests for the embedded root shell pane (kids-kiosk-ui).
+
+    These drive the actual UI through a pseudo-terminal and verify the
+    console-shell fixes end to end: raw-mode stdin forwarding into the
+    shell PTY, TIOCSWINSZ pane sizing, viewport-clamped rendering that
+    never corrupts the sidebar/footer, and the clean exit paths.
+    """
+
+    # Geometry for the 120x30 test pty with the default 6-line header:
+    #   side_w = min(34, max(20, 120-40)) = 34  ->  main_w = 120-34-1 = 85
+    #   viewport_top = 6+6 = 12, shell_rows = 30-6-6 = 18  (rows 12..29)
+    #   sidebar separator column = main_w+1 = 86, sidebar column = 87
+    COLS, ROWS = 120, 30
+    MAIN_W = 85
+    VIEWPORT_TOP = 12
+    VIEWPORT_BOTTOM = 29
+    SIDEBAR_COL = 87
+
+    def _env(self, name: str, *, idle_timeout: int | None = None) -> Path:
+        env = make_env(name)
+        if idle_timeout is not None:
+            cfg_data = json.loads((env / "config.json").read_text())
+            cfg_data["rules"]["shell_idle_timeout_seconds"] = idle_timeout
+            (env / "config.json").write_text(json.dumps(cfg_data, indent=2))
+        return env
+
+    def _enroll_shell_pin(self, env: Path, pin: str = "1234") -> None:
+        save_json(env / "state" / "pins.json", {"__shell__": hash_pin("__shell__", pin)})
+
+    def _open_shell(self, ui: PtySession, pin: str = "1234") -> None:
+        self.assertTrue(ui.read_until("Who is logging in?"), "menu never appeared")
+        ui.drain()
+        ui.send("5")
+        self.assertTrue(ui.read_until("Enter shell PIN"), "shell PIN prompt never appeared")
+        ui.send(f"{pin}\r")
+        self.assertTrue(ui.read_until("NOTICE: ROOT TERMINAL (ACTIVE)"),
+                        "root terminal banner never appeared")
+
+    def _shell_log(self, env: Path) -> str:
+        p = env / "state" / "logs" / "shell.log"
+        return p.read_text(encoding="utf-8") if p.exists() else ""
+
+    def test_shell_command_io_and_pane_bounds(self):
+        env = self._env("shell-io")
+        self._enroll_shell_pin(env)
+        with launch_ui(env, config=config_path(env), cols=self.COLS, rows=self.ROWS) as ui:
+            self._open_shell(ui)
+            self.assertTrue(ui.read_until("IRONCore Labs"),
+                            "attribution footer missing from the shell frame")
+            ui.drain()
+            # Typed input must reach the shell and its output render in-pane.
+            ui.send("echo SHELL_PANE_OK\r")
+            self.assertTrue(ui.read_until("SHELL_PANE_OK"),
+                            "command output never rendered inside the pane")
+            # A 400-column flood must wrap inside the (shell_rows x main_w)
+            # grid instead of spilling into the sidebar columns.
+            ui.drain()
+            ui.send("printf 'Q%.0s' $(seq 1 400)\r")
+            self.assertTrue(ui.read_count("Q", 400, timeout=15),
+                            "400-char output was not fully rendered")
+            ui.drain()
+            ui.send("echo BOUNDS_CHECK_DONE\r")
+            self.assertTrue(ui.read_until("BOUNDS_CHECK_DONE"),
+                            "post-overflow command never rendered")
+            stream = ui.buf
+            self.assertIn("│", stream)  # sidebar separator survives
+            # Every write into a viewport row must be a fixed-position row
+            # write starting at column 1 (at most main_w cells + separator),
+            # a sidebar-column write, or a bare cursor reposition — nothing
+            # may free-flow text across the sidebar boundary.
+            for m in re.finditer(r"\x1b\[(\d+);(\d+)H", stream):
+                row, col = int(m.group(1)), int(m.group(2))
+                if not (self.VIEWPORT_TOP <= row <= self.VIEWPORT_BOTTOM):
+                    continue
+                rest = stream[m.end():]
+                nxt = re.search(r"\x1b\[|\n|\r", rest)
+                seg = rest[:nxt.start()] if nxt else rest
+                if col == 1:
+                    self.assertLessEqual(
+                        len(seg), self.MAIN_W + 1,
+                        f"viewport row {row} write exceeded {self.MAIN_W}+1 cells")
+                elif col == self.SIDEBAR_COL:
+                    continue  # sidebar redraw area — allowed
+                else:
+                    self.assertEqual(
+                        seg, "",
+                        f"unexpected free-flowing write at viewport row {row}, col {col}")
+
+    def test_shell_exit_and_ctrl_d_return_to_menu(self):
+        env = self._env("shell-exit")
+        self._enroll_shell_pin(env)
+        with launch_ui(env, config=config_path(env), cols=self.COLS, rows=self.ROWS) as ui:
+            self._open_shell(ui)
+            ui.drain()
+            ui.send("exit\r")
+            self.assertTrue(ui.read_until("Who is logging in?", timeout=10),
+                            "menu did not return after typing exit")
+            log_text = self._shell_log(env)
+            self.assertIn("LOGIN", log_text)
+            self.assertIn("LOGOUT", log_text)
+            self.assertIn("reason=shell_exit", log_text)
+            # Re-enter and leave with Ctrl+D instead.
+            ui.drain()
+            ui.send("5")
+            self.assertTrue(ui.read_until("Enter shell PIN"))
+            ui.send("1234\r")
+            self.assertTrue(ui.read_until("NOTICE: ROOT TERMINAL (ACTIVE)"))
+            ui.drain()
+            # A ^D that lands while bash is still initializing is swallowed by
+            # the pty line discipline (same as a real terminal), so retry until
+            # the shell is ready — exactly what a human does.
+            returned = False
+            for _ in range(4):
+                ui.send("\x04")  # Ctrl+D -> EOF -> shell exits
+                if ui.read_until("Who is logging in?", timeout=4):
+                    returned = True
+                    break
+            self.assertTrue(returned, "menu did not return after Ctrl+D")
+            self.assertGreaterEqual(self._shell_log(env).count("LOGOUT"), 2)
+
+    def test_shell_idle_timeout_auto_exit(self):
+        env = self._env("shell-idle", idle_timeout=2)
+        self._enroll_shell_pin(env)
+        with launch_ui(env, config=config_path(env), cols=self.COLS, rows=self.ROWS) as ui:
+            self._open_shell(ui)
+            ui.drain()
+            # No input at all: the idle timeout must close the shell and
+            # return to the menu on its own.
+            self.assertTrue(ui.read_until("Who is logging in?", timeout=15),
+                            "idle timeout did not return to the menu")
+            log_text = self._shell_log(env)
+            self.assertIn("LOGIN", log_text)
+            self.assertIn("LOGOUT", log_text)
+            self.assertIn("reason=idle_timeout", log_text)
+
+    def test_shell_wrong_pin_and_esc_stay_on_menu(self):
+        env = self._env("shell-wrongpin")
+        self._enroll_shell_pin(env)
+        with launch_ui(env, config=config_path(env), cols=self.COLS, rows=self.ROWS) as ui:
+            self.assertTrue(ui.read_until("Who is logging in?"))
+            ui.send("5")
+            self.assertTrue(ui.read_until("Enter shell PIN"))
+            ui.send("9999\r")
+            self.assertTrue(ui.read_until("Wrong PIN"))
+            # Esc cancels the prompt: stay on the menu, no shell is spawned.
+            ui.send("\x1b")
+            self.assertTrue(ui.read_count("Who is logging in?", 2, timeout=10),
+                            "menu was not redrawn after Esc cancel")
+            self.assertNotIn("NOTICE: ROOT TERMINAL", strip_ansi(ui.buf))
+            self.assertEqual(self._shell_log(env), "")
+
+    def test_shell_pin_enrollment_then_shell(self):
+        env = self._env("shell-enroll")  # no pins.json yet
+        with launch_ui(env, config=config_path(env), cols=self.COLS, rows=self.ROWS) as ui:
+            self.assertTrue(ui.read_until("Who is logging in?"))
+            ui.drain()
+            ui.send("5")
+            self.assertTrue(ui.read_until("Shell Login Enrollment"))
+            self.assertTrue(ui.read_until("Choose a 4-to-6-digit shell PIN"))
+            ui.send("1234\r")
+            self.assertTrue(ui.read_until("Confirm shell PIN"))
+            ui.send("1234\r")
+            self.assertTrue(ui.read_until("Shell PIN enrolled successfully"))
+            self.assertTrue(ui.read_until("NOTICE: ROOT TERMINAL (ACTIVE)"))
+            pins = json.loads((env / "state" / "pins.json").read_text())
+            self.assertIn("__shell__", pins)
+            ui.drain()
+            ui.send("exit\r")
+            self.assertTrue(ui.read_until("Who is logging in?", timeout=10))
+
+    def test_shell_session_hides_welcome_banner(self):
+        # While inside an active [5] root shell the "Welcome, <kids names>"
+        # line must be suppressed (keep the idle-timeout notice), and it must
+        # reappear cleanly when the shell exits back to the menu.
+        env = self._env("shell-banner")
+        self._enroll_shell_pin(env)
+        with launch_ui(env, config=config_path(env), cols=self.COLS, rows=self.ROWS) as ui:
+            self._open_shell(ui)
+            # _open_shell already drained the menu frame (which carried the
+            # welcome line), so ui.buf now holds the root-shell frame only.
+            shell_screen = strip_ansi(ui.buf)
+            self.assertNotIn("WELCOME TESTKID & TESTKID2!", shell_screen)
+            self.assertIn("NOTICE: ROOT TERMINAL (ACTIVE)", shell_screen)
+            self.assertIn("Idle timeout: 180s", shell_screen)
+            ui.send("exit\r")
+            self.assertTrue(ui.read_until("Who is logging in?", timeout=10),
+                            "menu did not return after exit")
+            self.assertIn("WELCOME TESTKID & TESTKID2!", strip_ansi(ui.buf))
+
+
+class TestGdmIdleReaper(unittest.TestCase):
+    """Exercise gdm-idle-reaper against stubbed loginctl/systemctl/chvt.
+
+    Verifies the Switch User fixes: Class=greeter / Name=gdm* interception,
+    greeter termination without touching user sessions, autologin reset,
+    kids-kiosk start (only when inactive), the chvt 1 retry loop, and the
+    logout path that stops gdm.service and returns tty1 to the kiosk.
+    """
+
+    def _stub_dir(self, name: str) -> Path:
+        d = SCRATCH / name
+        if d.exists():
+            shutil.rmtree(d)
+        (d / "bin").mkdir(parents=True)
+        (d / "sessions").mkdir()
+        return d
+
+    def _write_stubs(self, d: Path) -> None:
+        bin_dir = d / "bin"
+
+        (bin_dir / "loginctl").write_text("""#!/usr/bin/env bash
+dir="$REAPER_TEST_DIR"
+cmd="${1:-}"; shift
+case "$cmd" in
+  list-sessions)
+    for f in "$dir"/sessions/*; do
+      [ -e "$f" ] || continue
+      basename "$f"
+    done
+    ;;
+  show-session)
+    cat "$dir/sessions/$1" 2>/dev/null
+    ;;
+  terminate-session)
+    echo "terminate-session $1" >> "$dir/calls.log"
+    rm -f "$dir/sessions/$1"
+    ;;
+esac
+exit 0
+""")
+        (bin_dir / "systemctl").write_text("""#!/usr/bin/env bash
+dir="$REAPER_TEST_DIR"
+cmd="${1:-}"; shift
+svc=""
+for a in "$@"; do
+  case "$a" in --*) ;; *) svc="$a"; break ;; esac
+done
+case "$cmd" in
+  is-active)
+    if [ "$svc" = "gdm.service" ]; then
+      [ -f "$dir/active.flag" ] && exit 0 || exit 1
+    fi
+    exit 1  # kids-kiosk.service reported inactive so the reaper starts it
+    ;;
+  start)
+    echo "systemctl start $svc" >> "$dir/calls.log"
+    ;;
+  stop)
+    echo "systemctl stop $svc" >> "$dir/calls.log"
+    [ "$svc" = "gdm.service" ] && rm -f "$dir/active.flag"
+    ;;
+esac
+exit 0
+""")
+        (bin_dir / "chvt").write_text("""#!/usr/bin/env bash
+echo "chvt $*" >> "$REAPER_TEST_DIR/calls.log"
+exit 0
+""")
+        (bin_dir / "fgconsole").write_text("""#!/usr/bin/env bash
+# First two calls report VT 2 (GDM stole it), then VT 1 — exercises retries.
+n=$(cat "$REAPER_TEST_DIR/fgcount" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$REAPER_TEST_DIR/fgcount"
+if [ "$n" -le 2 ]; then echo 2; else echo 1; fi
+""")
+        (bin_dir / "pkill").write_text("""#!/usr/bin/env bash
+echo "pkill $*" >> "$REAPER_TEST_DIR/calls.log"
+exit 0
+""")
+        (bin_dir / "sed").write_text("""#!/usr/bin/env bash
+echo "sed $*" >> "$REAPER_TEST_DIR/calls.log"
+exit 0
+""")
+        for stub in bin_dir.iterdir():
+            stub.chmod(0o755)
+
+    def _run_reaper(self, d: Path, grace: str = "1") -> subprocess.Popen:
+        e = os.environ.copy()
+        e["REAPER_TEST_DIR"] = str(d)
+        e["GDM_REAPER_LOG"] = str(d / "reaper.log")
+        e["GDM_REAPER_GRACE_SECONDS"] = grace
+        e["PATH"] = f"{d / 'bin'}:{e.get('PATH', '')}"
+        return subprocess.Popen([str(REPO / "gdm-idle-reaper")], env=e,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _calls(self, d: Path) -> str:
+        p = d / "calls.log"
+        return p.read_text() if p.exists() else ""
+
+    def test_greeter_interception_terminates_and_reclaims_tty1(self):
+        d = self._stub_dir("reaper-greeter")
+        self._write_stubs(d)
+        # Active user session + a Switch User greeter session.
+        (d / "sessions" / "5").write_text("Type=wayland\nName=testuser\nClass=user\nState=active\n")
+        (d / "sessions" / "2").write_text("Type=wayland\nName=gdm\nClass=greeter\nState=active\n")
+        (d / "active.flag").write_text("")
+        proc = self._run_reaper(d)
+        try:
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                calls = self._calls(d)
+                if "terminate-session 2" in calls and "chvt 1" in calls:
+                    break
+                time.sleep(0.1)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        calls = self._calls(d)
+        self.assertIn("terminate-session 2", calls)        # greeter terminated
+        self.assertNotIn("terminate-session 5", calls)     # user session kept alive
+        self.assertIn("systemctl start kids-kiosk.service", calls)
+        self.assertIn("chvt 1", calls)
+        self.assertIn("AutomaticLoginEnable=False", calls)  # autologin reset
+        self.assertIn("pkill", calls)                       # greeter compositor cleanup
+        reaper_log = (d / "reaper.log").read_text()
+        self.assertIn("greeter", reaper_log)
+
+    def test_logout_stops_gdm_and_returns_to_kiosk(self):
+        d = self._stub_dir("reaper-logout")
+        self._write_stubs(d)
+        (d / "sessions" / "5").write_text("Type=wayland\nName=testuser\nClass=user\nState=active\n")
+        (d / "active.flag").write_text("")
+        proc = self._run_reaper(d)
+        try:
+            # Let the first scan register the user session (saw_user=1)...
+            time.sleep(1.5)
+            # ...then "log out": the user session disappears while gdm stays up.
+            (d / "sessions" / "5").unlink()
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and proc.poll() is None:
+                time.sleep(0.1)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        calls = self._calls(d)
+        self.assertIn("systemctl stop gdm.service", calls)
+        self.assertIn("systemctl start kids-kiosk.service", calls)
+        self.assertIn("chvt 1", calls)
+        self.assertNotIn("terminate-session", calls)  # nothing to terminate
+        self.assertEqual(proc.returncode, 0)
+        reaper_log = (d / "reaper.log").read_text()
+        self.assertIn("All graphical users logged out", reaper_log)
+
+    def test_grace_period_defers_stop_after_startup(self):
+        # Newly started gdm.service must get a grace window before
+        # user_sessions == 0 is treated as "everyone logged out", otherwise a
+        # fresh autologin start would be reaped mid-spawn and bounce back to
+        # the kiosk menu.
+        d = self._stub_dir("reaper-grace")
+        self._write_stubs(d)
+        (d / "sessions" / "5").write_text("Type=wayland\nName=testuser\nClass=user\nState=active\n")
+        (d / "active.flag").write_text("")
+        proc = self._run_reaper(d, grace="6")
+        try:
+            # Register the user session (saw_user=1), then log out immediately
+            # while still inside the ~6s startup grace window.
+            time.sleep(1.5)
+            (d / "sessions" / "5").unlink()
+            time.sleep(3.0)  # still within the 6s grace window
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        calls = self._calls(d)
+        self.assertNotIn("systemctl stop gdm.service", calls)
+        self.assertNotIn("terminate-session", calls)
+        reaper_log = (d / "reaper.log").read_text()
+        self.assertNotIn("All graphical users logged out", reaper_log)
 
 
 if __name__ == "__main__":

@@ -63,6 +63,17 @@ log_msg() {
   echo "[$(date -Is)] $1" >> "$LOG_FILE" 2>/dev/null || true
 }
 
+# Start gdm-idle-reaper as a transient unit whenever (re)starting gdm.service,
+# but only if it isn't already running (one instance at a time).
+ensure_reaper_running() {
+  if systemctl is-active --quiet gdm-idle-reaper.service 2>/dev/null; then
+    return 0
+  fi
+  log_msg "Starting gdm-idle-reaper transient unit (gdm.service (re)started)"
+  systemd-run --unit=gdm-idle-reaper --collect /usr/local/bin/gdm-idle-reaper \
+    >/dev/null 2>&1 || true
+}
+
 existing_sid=""
 existing_vt=""
 while read -r sid; do
@@ -82,15 +93,38 @@ done < <(loginctl list-sessions --no-legend | awk '{print $1}')
 if [ -n "$existing_sid" ] && [ -n "$existing_vt" ] && [ "$existing_vt" != "0" ]; then
   log_msg "Resuming existing session $existing_sid for $TARGET_USER on VT $existing_vt"
   loginctl unlock-session "$existing_sid" 2>/dev/null || true
+  loginctl activate "$existing_sid" 2>/dev/null || true
   chvt "$existing_vt"
   exit 0
 fi
 
 log_msg "Starting new direct GDM autologin session for $TARGET_USER"
-printf "[daemon]\nAutomaticLoginEnable=True\nAutomaticLogin=%s\nDefaultSession=gnome.desktop\n" "$TARGET_USER" > /etc/gdm/custom.conf
+GDM_CONF="${GDM_CUSTOM_CONF:-/etc/gdm/custom.conf}"
+printf "[daemon]\nAutomaticLoginEnable=True\nAutomaticLogin=%s\nDefaultSession=gnome.desktop\n" "$TARGET_USER" > "$GDM_CONF"
 
-if systemctl is-active --quiet gdm.service; then
-  gdbus call --system --dest org.gnome.DisplayManager --object-path /org/gnome/DisplayManager/LocalDisplayFactory --method org.gnome.DisplayManager.LocalDisplayFactory.CreateTransientDisplay >/dev/null 2>&1 || systemctl restart gdm.service
+# Count active non-greeter graphical user sessions.
+user_sessions=0
+while read -r sid; do
+  [ -z "$sid" ] && continue
+  info=$(loginctl show-session "$sid" -p Type -p Name -p Class -p State 2>/dev/null | tr '\n' ' ')
+  case "$info" in
+    *"Class=greeter"*|*"Name=gdm"*) ;;
+    *"Type=wayland"*|*"Type=x11"*) user_sessions=$((user_sessions + 1)) ;;
+  esac
+done < <(loginctl list-sessions --no-legend | awk '{print $1}')
+
+if [ "$user_sessions" -eq 0 ]; then
+  # No other family member is already on a graphical VT. Restart GDM so it
+  # re-reads AutomaticLogin=True and logs $TARGET_USER straight into GNOME
+  # with zero greeter (no Class=greeter session for gdm-idle-reaper to reap).
+  log_msg "No active graphical user sessions -> restarting gdm.service for autologin of $TARGET_USER"
+  systemctl restart gdm.service
+  ensure_reaper_running
 else
-  systemctl start gdm.service
+  # Another family member is already logged in on another VT: spawn a
+  # transient GDM display / user switch for $TARGET_USER instead of restarting
+  # GDM (which would kick the other user off their session).
+  log_msg "user_sessions=$user_sessions > 0 -> creating transient GDM display for $TARGET_USER"
+  gdbus call --system --dest org.gnome.DisplayManager --object-path /org/gnome/DisplayManager/LocalDisplayFactory --method org.gnome.DisplayManager.LocalDisplayFactory.CreateTransientDisplay >/dev/null 2>&1 || systemctl restart gdm.service
+  ensure_reaper_running
 fi

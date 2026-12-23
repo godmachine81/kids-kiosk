@@ -35,6 +35,7 @@ __all__ = [
     "DEFAULT_SIDEBAR",
     "Profile",
     "Paths",
+    "VERSION",
     "default_config_path",
     "ensure_parent_dir",
     "hash_pin",
@@ -100,6 +101,10 @@ DEFAULT_AIBRIDGE_MONITOR: dict = {
     "url": "http://localhost:9000",   # base URL of the ai-bridge gateway
     "api_key": "",             # optional; sent as 'Authorization: Bearer <key>'
 }
+
+# Running kiosk build tag. Appended to the green attribution footer in
+# kids-kiosk-ui so the active deployed build is always visible on tty1.
+VERSION = "v1.2.4"
 
 
 class ConfigError(Exception):
