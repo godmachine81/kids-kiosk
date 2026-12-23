@@ -38,6 +38,11 @@ def main() -> None:
             print(f"[RESET] Cleared PIN for {who} — they will set a new PIN on next login.")
         else:
             print(f"Usage: kid-pass reset <{names_joined}|all>")
+    elif cmd == "reset" and len(argv) > 1 and argv[1] == "--shell":
+        # Reset the reserved __shell__ PIN
+        pins_new = {k: v for k, v in pins.items() if k != "__shell__"}
+        save_json(pins_file, pins_new)
+        print("[RESET] Cleared shell PIN.")
     elif cmd == "set" and len(argv) > 2:
         who_typed = argv[1].lower()
         pin = argv[2].strip()
@@ -49,9 +54,22 @@ def main() -> None:
             print(f"[SET] Updated PIN for {who}.")
         else:
             print(f"Usage: kid-pass set <{names_joined}> <{min_d}-to-{max_d}-digit-pin>")
+    elif cmd == "--shell":
+        # Enroll/reset the reserved __shell__ PIN
+        who = "__shell__"
+        pin = input(f"Set shell PIN (4-6 digits, {cfg.rules['pin_min_digits']}-to-{cfg.rules['pin_max_digits']}): ").strip()
+        min_d, max_d = cfg.rules["pin_min_digits"], cfg.rules["pin_max_digits"]
+        if pin.isdigit() and min_d <= len(pin) <= max_d:
+            pins[who] = hash_pin(who, pin)
+            save_json(pins_file, pins)
+            print(f"[SET] Shell PIN enrolled.")
+        else:
+            print(f"PIN must be {min_d}-to-{max_d} digits. Nothing changed.")
     else:
         for who in users_by_lower.values():
             print(f"  {who}: {'ENROLLED' if who in pins else 'NOT SET (will enroll on next login)'}")
+        shell_set = "__shell__" in pins
+        print(f"  __shell__: {'ENROLLED' if shell_set else 'NOT SET (will enroll on first shell login)'}")
 
 
 if __name__ == "__main__":

@@ -140,7 +140,9 @@ The welcome screen is drawn as three full-width bands:
     "allow_shell_login": true,           // show the "Shell Login" menu entry?
     "shell_login_key": "5",              // which key triggers it (must not clash)
     "quote_key": "r",                    // which key forces a new quote
-    "launcher": "/usr/local/bin/gnome-kiosk-launch"
+    "launcher": "/usr/local/bin/gnome-kiosk-launch",
+    "shell_pin_required": true,          // whether a PIN is required for shell login (default: true)
+    "shell_idle_timeout_seconds": 180,   // idle timeout in seconds (0 = disabled, default: 180)
   },
   "quotes": {
     "active_pack": "family",             // uses <quotes_dir>/family.txt
@@ -200,6 +202,13 @@ kid-pass status
 kid-pass set Alex 1234
 kid-pass reset Alex
 kid-pass reset all
+
+# Shell PIN management (reserved __shell__ key)
+kid-pass --shell              # enroll/reset the shell PIN (4-6 digits)
+kid-pass reset --shell        # clear the shell PIN
+
+# Shell timeout (kids-kiosk-ui only)
+kids-kiosk-ui --shell-timeout SECONDS   # override shell_idle_timeout_seconds
 
 # Quote packs
 kid-motd add "Have an awesome Monday!"

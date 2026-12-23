@@ -62,6 +62,8 @@ DEFAULT_RULES: dict = {
     "shell_login_key": "5",
     "quote_key": "r",
     "launcher": "/usr/local/bin/gnome-kiosk-launch",
+    "shell_pin_required": True,
+    "shell_idle_timeout_seconds": 180,
 }
 
 # IRONCORE LABS branding header (figlet "standard" font, ~67 columns wide).
@@ -137,6 +139,31 @@ def pop_config_option(argv: list[str]) -> tuple[list[str], str | None]:
             return argv[:i] + argv[i + 2:], argv[i + 1]
         if arg.startswith("--config="):
             return argv[:i] + argv[i + 1:], arg[len("--config="):]
+    return argv, None
+
+
+def pop_shell_timeout(argv: list[str]) -> tuple[list[str], int | None]:
+    """Strip a ``--shell-timeout SECONDS`` option out of argv.
+
+    Returns ``(remaining_argv, seconds_or_None)``. The option may appear
+    anywhere in argv.
+    """
+    argv = list(argv)
+    for i, arg in enumerate(argv):
+        if arg == "--shell-timeout":
+            if i + 1 >= len(argv):
+                raise ConfigError("--shell-timeout requires a seconds argument")
+            try:
+                val = int(argv[i + 1])
+            except ValueError:
+                raise ConfigError("--shell-timeout requires an integer seconds value")
+            return argv[:i] + argv[i + 2:], val
+        if arg.startswith("--shell-timeout="):
+            try:
+                val = int(arg[len("--shell-timeout="):])
+            except ValueError:
+                raise ConfigError("--shell-timeout= requires an integer seconds value")
+            return argv[:i] + argv[i + 1:], val
     return argv, None
 
 
@@ -413,6 +440,11 @@ class Config:
         rules["launcher"] = str(rules["launcher"]).strip()
         if not rules["launcher"]:
             raise ConfigError(f"{source_path}: rules.launcher must not be empty")
+
+        # -- new shell PIN rules -----------------------------------------------
+        rules["shell_pin_required"] = bool(rules["shell_pin_required"])
+        rules["shell_idle_timeout_seconds"] = _int("shell_idle_timeout_seconds", 0, 3600)
+        # -----------------------------------------------------------------------
 
         profile_keys = {p.key for p in profiles}
         if rules["allow_shell_login"]:

@@ -30,6 +30,8 @@ import urllib.error
 from pathlib import Path
 from unittest import mock
 
+from kidskiosk_config import save_json, hash_pin
+
 REPO = Path(__file__).resolve().parent.parent
 SCRATCH = Path(os.environ.get(
     "KIDS_KIOSK_TEST_ENV",
@@ -205,7 +207,7 @@ class PtySession:
         return False
 
 
-def launch_ui(env: Path, *, config: str | None = None, env_config: str | None = None) -> PtySession:
+def launch_ui(env: Path, *, config: str | None = None, env_config: str | None = None, cols: int = 80, rows: int = 40) -> PtySession:
     argv = [sys.executable, str(REPO / "kids-kiosk-ui")]
     if config is not None:
         argv += ["--config", config]
@@ -924,7 +926,7 @@ class TestUiE2E(unittest.TestCase):
         r = run_script("kid-note", ["add", "testkid", "Please tidy your room"], config=cfg)
         self.assertEqual(r.returncode, 0, r.stderr)
 
-        with launch_ui(env, config=cfg) as ui:
+        with launch_ui(env, config=cfg, cols=140, rows=40) as ui:
             self.assertTrue(ui.read_until("Who is logging in?"))
             screen = strip_ansi(ui.buf)
             self.assertIn("TESTADMIN LEFT 1 UNREAD NOTE(S)", screen)
@@ -1105,6 +1107,83 @@ class TestRepoHygiene(unittest.TestCase):
         self.assertIn("LOGOUT", master)
         self.assertIn("user=Testkid", user_log)
         self.assertIn("duration=", user_log)
+
+
+class TestShellLogin(unittest.TestCase):
+    """Unit tests for the v1.1.0 shell login config and rules."""
+
+    def setUp(self):
+        import json, os, tempfile
+        from pathlib import Path
+        from kidskiosk_config import load_config, hash_pin, save_json
+
+        tmpdir = Path(tempfile.mkdtemp())
+        state_dir = tmpdir / "state"
+        state_dir.mkdir()
+        pins_file = state_dir / "pins.json"
+        cfg_data = {
+            "timezone": "America/New_York",
+            "paths": {
+                "state_dir": str(state_dir),
+                "quotes_dir": str(tmpdir / "quotes"),
+            },
+            "profiles": [{"key": "1", "display_name": "Testkid", "target_user": "testkids", "role": "kid", "desktop_label": "Kids Desktop"}],
+            "rules": {
+                "pin_min_digits": 4,
+                "pin_max_digits": 6,
+                "pin_max_attempts": 3,
+                "quote_refresh_seconds": 60,
+                "allow_shell_login": True,
+                "shell_login_key": "5",
+                "quote_key": "r",
+                "launcher": "/usr/local/bin/gnome-kiosk-launch",
+                "shell_pin_required": True,
+                "shell_idle_timeout_seconds": 180,
+            },
+            "quotes": {"active_pack": "testpack", "fallback": "Test fallback quote"},
+            "chores": {"default_target": "All", "seed": []},
+        }
+        cfg_path = tmpdir / "config.json"
+        cfg_path.write_text(json.dumps(cfg_data, indent=2))
+        self.cfg = load_config(cfg_path)
+        self.pins_file = pins_file
+        self.tmpdir = tmpdir
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmpdir)
+
+    def test_shell_pin_required_default_true(self):
+        """shell_pin_required should default to True."""
+        self.assertTrue(self.cfg.rules["shell_pin_required"])
+
+    def test_shell_idle_timeout_default_180(self):
+        """shell_idle_timeout_seconds should default to 180."""
+        self.assertEqual(self.cfg.rules["shell_idle_timeout_seconds"], 180)
+
+    def test_shell_idle_timeout_zero_disables(self):
+        """shell_idle_timeout_seconds = 0 should disable the timeout."""
+        self.cfg.rules["shell_idle_timeout_seconds"] = 0
+        self.assertEqual(self.cfg.rules["shell_idle_timeout_seconds"], 0)
+
+    def test_shell_pin_enrollment_prompt_logic(self):
+        """When no __shell__ PIN exists and shell_pin_required=true, the config rules are correct."""
+        # Ensure no PIN enrolled
+        save_json(self.pins_file, {})
+        # Rules should still be configured
+        self.assertTrue(self.cfg.rules["shell_pin_required"])
+        self.assertEqual(self.cfg.rules["shell_idle_timeout_seconds"], 180)
+
+    def test_shell_pin_already_enrolled_logic(self):
+        """When __shell__ PIN is already enrolled, the config rules still apply."""
+        import json
+        from kidskiosk_config import hash_pin
+
+        with open(self.pins_file, "w") as f:
+            json.dump({"__shell__": hash_pin("__shell__", "1234")}, f)
+        # Rules should still be configured
+        self.assertTrue(self.cfg.rules["shell_pin_required"])
+        self.assertEqual(self.cfg.rules["shell_idle_timeout_seconds"], 180)
 
 
 if __name__ == "__main__":

@@ -1,44 +1,42 @@
 #!/usr/bin/env python3
-"""kid-note — add/list/delete the targeted notes & chores shown on the kiosk.
-
-Valid note targets and the notes file location come from the kids-kiosk
-config file (profiles' display names + "All").
-
-Config resolution: --config PATH  >  $KIDS_KIOSK_CONFIG  >  ~/.config/kids-kiosk/config.json
-"""
 import sys
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
-try:
-    from kidskiosk_config import (
-        ConfigError, load_config, load_json, pop_config_option,
-        resolve_config_path, save_json,
-    )
-except ImportError:
-    sys.exit("kids-kiosk: kidskiosk_config.py must be installed next to kid-note (see README.md).")
+SCRIPT_DIR = Path(__file__).resolve().parent
+for p in (str(SCRIPT_DIR), "/usr/local/bin"):
+    if p not in sys.path:
+        sys.path.insert(0, p)
 
+import kidskiosk_config as kc
 
 def main() -> None:
-    argv, config_arg = pop_config_option(sys.argv[1:])
-    cfg = load_config(resolve_config_path(config_arg))
-    notes_file = cfg.paths.notes_file
+    try:
+        args, cfg_arg = kc.pop_config_option(sys.argv[1:])
+        cfg = kc.load_config(kc.resolve_config_path(cfg_arg))
+    except kc.ConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    notes_path = cfg.paths.notes_file
+    names_map = {"all": "All"}
+    for p in cfg.profiles:
+        names_map[p.display_name.lower()] = p.display_name
     tz = ZoneInfo(cfg.timezone)
-    targets_by_lower = {p.display_name.lower(): p.display_name for p in cfg.profiles}
 
-    notes = load_json(notes_file, [])
-    cmd = argv[0] if argv else "list"
+    cmd = args[0] if args else "list"
+    notes = kc.load_json(notes_path, [])
+    if not isinstance(notes, list):
+        notes = []
 
-    if cmd == "add" and len(argv) > 1:
-        args = argv[1:]
-        target = cfg.chores_default_target
-        if args[0].lower() == "all" and len(args) > 1:
-            target = "All"
-            args = args[1:]
-        elif args[0].lower() in targets_by_lower and len(args) > 1:
-            target = targets_by_lower[args[0].lower()]
-            args = args[1:]
-        text = " ".join(args).strip()
+    if cmd == "add" and len(args) > 1:
+        target = cfg.chores_default_target or "All"
+        rest = args[1:]
+        if rest[0].lower() in names_map and len(rest) > 1:
+            target = names_map[rest[0].lower()]
+            rest = rest[1:]
+        text = " ".join(rest).strip()
         notes.append({
             "target": target,
             "text": text,
@@ -46,33 +44,28 @@ def main() -> None:
             "read_by": "",
             "read_at": "",
         })
-        save_json(notes_file, notes)
+        kc.save_json(notes_path, notes)
         print(f"[ADDED] For {target}: {text}")
-    elif cmd == "del" and len(argv) > 1 and argv[1].isdigit():
-        idx = int(argv[1]) - 1
+    elif cmd == "del" and len(args) > 1 and args[1].isdigit():
+        idx = int(args[1]) - 1
         if 0 <= idx < len(notes):
             removed = notes.pop(idx)
-            save_json(notes_file, notes)
-            print(f"[DELETED] #{idx+1}: {removed.get('text','')}")
+            kc.save_json(notes_path, notes)
+            print(f"[DELETED] #{idx + 1}: {removed.get('text', '')}")
     elif cmd == "clear":
-        if len(argv) > 1 and argv[1] == "read":
+        if len(args) > 1 and args[1] == "read":
             notes = [n for n in notes if not n.get("read_by")]
-            save_json(notes_file, notes)
+            kc.save_json(notes_path, notes)
             print("[CLEARED] Removed all read notes.")
         else:
-            save_json(notes_file, [])
+            kc.save_json(notes_path, [])
             print("[CLEARED] All notes cleared.")
     else:
         if not notes:
             print("No active notes/chores.")
         for i, n in enumerate(notes, 1):
             st = f"READ by {n['read_by']} @ {n['read_at']}" if n.get("read_by") else "UNREAD"
-            print(f"{i}. [{n.get('target','All')}] {n.get('text','')}  -->  ({st})")
-
+            print(f"{i}. [{n.get('target', 'All')}] {n.get('text', '')}  -->  ({st})")
 
 if __name__ == "__main__":
-    try:
-        main()
-    except ConfigError as exc:
-        print(f"kids-kiosk: {exc}", file=sys.stderr)
-        sys.exit(1)
+    main()

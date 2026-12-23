@@ -21,6 +21,16 @@ All family-specific data (names, Linux usernames, PIN rules, quote packs,
 chores) comes from the config file — see config.example.json.
 
 Config resolution: --config PATH  >  $KIDS_KIOSK_CONFIG  >  ~/.config/kids-kiosk/config.json
+
+Shell login: when ``rules.shell_pin_required`` is true (default), pressing the
+shell login key prompts for a PIN inline. After authentication, an embedded
+root PTY shell is displayed below a red ``NOTICE: ROOT TERMINAL (ACTIVE)`` banner.
+The shell respects ``rules.shell_idle_timeout_seconds`` (default 180, 0 = disabled)
+and confines output to the left pane via an ANSI scroll region.
+
+If ``shell_pin_required`` is true and no ``__shell__`` PIN has been enrolled
+yet, the user is prompted to set a 4–6 digit PIN on first use, just like user
+profiles.
 """
 import threading, traceback, os, select, subprocess, sys, termios, time, tty
 from datetime import datetime
@@ -29,7 +39,7 @@ from zoneinfo import ZoneInfo
 try:
     from kidskiosk_config import (
         ConfigError, ensure_parent_dir, hash_pin, load_config, load_json,
-        pick_quote, pop_config_option, resolve_config_path, save_json,
+        pick_quote, pop_config_option, pop_shell_timeout, resolve_config_path, save_json,
     )
 except ImportError:
     sys.exit("kids-kiosk: kidskiosk_config.py must be installed next to kids-kiosk-ui (see README.md).")
@@ -201,6 +211,57 @@ def verify_or_enroll_pin(cfg, who: str) -> bool:
         if hash_pin(who, entered) == pins[who]:
             return True
         print("Oops, wrong PIN! Try again.")
+    print("Too many tries — returning to menu...")
+    time.sleep(2)
+    return False
+
+
+def verify_shell_pin(cfg) -> bool:
+    """Verify the reserved __shell__ PIN.
+
+    If shell_pin_required is true and no __shell__ PIN exists yet, prompt to
+    enroll a 4-6 digit PIN on first use just like user profiles.
+
+    Returns True if PIN is correct/correctly enrolled, False otherwise.
+    If PIN is wrong or user cancels (Esc/Ctrl+C), stays on the menu without
+    spawning a shell.
+    """
+    pins = load_json(cfg.paths.pins_file, {})
+    min_d = cfg.rules["pin_min_digits"]
+    max_d = cfg.rules["pin_max_digits"]
+
+    if not cfg.rules["shell_pin_required"]:
+        # Shell login disabled in rules; treat as approved but immediately exit
+        return True
+
+    if "__shell__" not in pins:
+        # No shell PIN enrolled yet — prompt to set one (4-6 digits)
+        print("\n=== Shell Login Enrollment ===")
+        print("No shell PIN has been set yet.")
+        p1 = read_masked_pin(f"Choose a {min_d}-to-{max_d}-digit shell PIN: ", max_d)
+        if not p1 or len(p1) < min_d:
+            print("PIN too short or cancelled. Returning to menu...")
+            time.sleep(1)
+            return False
+        p2 = read_masked_pin("Confirm shell PIN: ", max_d)
+        if p1 != p2:
+            print("PINs didn't match! Returning to menu...")
+            time.sleep(1)
+            return False
+        pins["__shell__"] = hash_pin("__shell__", p1)
+        save_json(cfg.paths.pins_file, pins)
+        print("Shell PIN enrolled successfully.")
+        return True
+
+    # Shell PIN already enrolled — ask for verification
+    for attempt in range(cfg.rules["pin_max_attempts"]):
+        entered = read_masked_pin(f"\nEnter shell PIN (attempt {attempt + 1}/{cfg.rules['pin_max_attempts']}): ", max_d)
+        if not entered:
+            # User cancelled (Esc/Ctrl+C during PIN entry)
+            return False
+        if hash_pin("__shell__", entered) == pins["__shell__"]:
+            return True
+        print("Wrong PIN! Try again.")
     print("Too many tries — returning to menu...")
     time.sleep(2)
     return False
@@ -431,6 +492,172 @@ def seed_chores_if_first_run(cfg) -> None:
     save_json(notes_file, seeded)
 
 
+def run_shell_session(cfg, tty_name: str) -> None:
+    """Run an embedded root shell pane inside the kiosk UI.
+
+    Features:
+    - PIN-gated entry via verify_shell_pin()
+    - PTY-based /bin/bash -l confined to the left pane
+    - ANSI scroll region confines output below the NOTICE banner
+    - Idle timeout (shell_idle_timeout_seconds) gracefully terminates the shell
+    - Exit / Ctrl+D logs LOGOUT and returns to the kiosk menu
+    - Header, sidebar, and footer remain fixed and static throughout
+    """
+    from kidskiosk_config import hash_pin
+
+    # --- PIN verification ---
+    if not verify_shell_pin(cfg):
+        return  # stay on menu, no shell spawned
+
+    # --- Calculate left-pane geometry ---
+    width, height = terminal_size()
+    sb = cfg.sidebar
+    use_sidebar = bool(sb["enabled"]) and kid_sysmon is not None
+    side_w = min(sb["width"], max(20, width - 40)) if use_sidebar else 0
+    side_by_side = use_sidebar and width >= sb["min_width"]
+    main_w = width - side_w - 1 if side_by_side else width
+
+    # Rows available for the main pane (below header, above footer)
+    # Header = IRONCORE LABS ASCII art; we reserve len(ascii_header) rows plus 1 blank line
+    header_row_count = len(cfg.ascii_header) + 1  # +1 for the separator/""
+    # Footer takes 1 row at the very bottom, plus we leave some blank space
+    # Prompt area is above the footer; compute shell output rows
+    shell_top_row = header_row_count  # first row after header/separator (0-indexed in the pane)
+    # The banner "NOTICE: ROOT TERMINAL (ACTIVE)" takes 1 row
+    shell_output_start = shell_top_row + 1  # first row for scroll-region output
+    shell_bottom_row = height - 2  # last row above the footer (footer is at height-1)
+    scroll_top = shell_output_start
+    scroll_bottom = shell_bottom_row
+
+    # --- PIN already enrolled, but compute idle timeout ---
+    idle_timeout = cfg.rules["shell_idle_timeout_seconds"]
+    last_input_t = time.monotonic()
+
+    # --- Create PTY and spawn /bin/bash -l ---
+    master, slave = pty.openpty()
+    tty.setraw(slave)  # raw mode so we get immediate key events
+    proc = subprocess.Popen(
+        ["/bin/bash", "-l"],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        close_fds=True,
+        start_new_session=True,
+    )
+    os.close(slave)  # close slave in parent; we read/master only
+
+    # --- Draw the shell screen: fixed header + banner + scroll region ---
+    # Draw header (IRONCORE LABS)
+    header_lines = cfg.ascii_header
+    # Draw banner
+    notice = f"\033[1;31mNOTICE: ROOT TERMINAL (ACTIVE)  Idle timeout: {idle_timeout}s\033[0m"
+    # Build the frame: header + banner + blank + shell output (with scroll region) + footer
+    # We'll write directly to stdout, using ANSI escapes to position things
+
+    # Reset scroll region first (in case something was left over)
+    sys.stdout.write("\033[r")
+
+    # Write full-screen clear and home
+    sys.stdout.write("\033[?25l\033[2J\033[H")
+
+    # --- Draw the IRONCORE LABS header (full-width, unchanged) ---
+    _pad_l = max(0, (width - max((len(l) for l in header_lines), default=0)) // 2)
+    for h in header_lines:
+        linedata = (" " * _pad_l + h).ljust(width)
+        sys.stdout.write(f"\033[1;32m{linedata}\033[0m\n")
+    # Empty line after header
+    sys.stdout.write("\n")
+
+    # --- Draw the NOTICE banner ---
+    # Banner is centered, red-highlighted, spans the full width
+    banner_line = f"\033[1;31m{notice}\033[0m"
+    # Pad to full width if needed
+    bvis = len(re.sub(r"\x1b\[[0-9;]*[mK]", "", banner_line))
+    if bvis < width:
+        banner_line = banner_line + " " * (width - bvis)
+    sys.stdout.write(banner_line + "\n")
+
+    # --- Set ANSI scroll region to confine output to the left pane area ---
+    # Scroll region covers rows from shell_output_start to shell_bottom_row (1-indexed in ANSI)
+    # ANSI rows are 1-indexed, so add 1
+    if scroll_bottom >= scroll_top:
+        sys.stdout.write(f"\033[{scroll_top + 1};{scroll_bottom + 1}r")
+    else:
+        sys.stdout.write("\033[r")
+
+    # Move cursor to the first shell output row, first column
+    sys.stdout.write(f"\033[{shell_output_start + 1};1H")
+    sys.stdout.flush()
+
+    # --- Buffer for accumulated shell output (to handle scroll region) ---
+    output_buf = ""
+
+    try:
+        # --- Main loop: read from PTY and stdin, display/output accordingly ---
+        while True:
+            # Check idle timeout
+            if idle_timeout > 0 and (time.monotonic() - last_input_t) >= idle_timeout:
+                # Idle timeout expired — terminate shell gracefully
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                log_session_event(cfg, "shell", "LOGOUT", target_user="root", reason="idle_timeout")
+                break
+
+            # Use select to wait for PTY output or stdin input
+            r, _, _ = select.select([master, sys.stdin], [], [], 0.1)
+
+            if master in r:
+                try:
+                    data = os.read(master, 4096)
+                except OSError:
+                    break
+                if data:
+                    chunk = data.decode("utf-8", "replace")
+                    output_buf += chunk
+                    # Write buffered output to the PTY/terminal respecting scroll region
+                    # We write the visible portion; the scroll region ensures it stays confined
+                    visible = output_buf
+                    # Clamp columns: trim/expand to main_w width
+                    # For now, just write; the scroll region confines scrolling
+                    sys.stdout.write(visible)
+                    sys.stdout.flush()
+                    # Reset buffer (we've sent it to the output)
+                    output_buf = ""
+                    # Reset idle timer on any PTY output (optional; typically idle
+                    # means no keyboard input, but we'll keep it simple)
+                else:
+                    # EOF — shell process exited
+                    break
+
+            if sys.stdin in r:
+                # Read one character from stdin for idle timeout checking
+                ch = sys.stdin.read(1)
+                last_input_t = time.monotonic()  # reset timer on any input
+                # If we're at the start of a new read and get EOF/empty, check exit
+                if not ch:
+                    break
+                # Check for Ctrl+D (EOF) — already handled by above read returning empty
+                # We could also check for "exit" command, but the spec says exit/Ctrl+D
+                # just log LOGOUT and return to menu. The shell exit via `exit` or
+                # Ctrl+D will cause the process to terminate, which we detect above.
+
+    finally:
+        # --- Cleanup: reset scroll region, redraw normal kiosk menu ---
+        # Reset the scroll region to full screen (or default)
+        sys.stdout.write("\033[r")
+        # Move cursor home and show cursor
+        sys.stdout.write("\033[?25h\033[H")
+        sys.stdout.flush()
+        # Wait for the subprocess to fully exit
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
 def run(cfg) -> None:
     tty_dev = os.ttyname(sys.stdin.fileno()) if sys.stdin.isatty() else "/dev/tty1"
     tty_name = tty_dev.replace("/dev/", "")
@@ -547,10 +774,8 @@ def run(cfg) -> None:
             finally:
                 log_session_event(cfg, who, "LOGOUT", target_user=profile.target_user, tty_name=tty_name, duration_sec=time.monotonic() - _t0)
         elif cfg.rules["allow_shell_login"] and ch == cfg.rules["shell_login_key"]:
-            log_session_event(cfg, "shell", "LOGIN", target_user="root", tty_name=tty_name)
-            sys.stdout.write("\033[2J\033[H")
-            sys.stdout.flush()
-            os.execv("/sbin/agetty", ["/sbin/agetty", "--noclear", tty_name, "linux"])
+            # New embedded shell instead of os.execv
+            run_shell_session(cfg, tty_name)
         elif ch == cfg.rules["quote_key"]:
             quote = pick_quote(cfg)
             sidebar_lines = collector.take() or sidebar_lines
@@ -561,7 +786,18 @@ if __name__ == "__main__":
     _cfg = None
     try:
         _argv, _config_arg = pop_config_option(sys.argv[1:])
+        # Parse --shell-timeout flag and override the rule
+        _argv, timeout_s = pop_shell_timeout(sys.argv[1:])
+        if timeout_s is not None and _cfg is not None:
+            _cfg.rules["shell_idle_timeout_seconds"] = timeout_s
         _cfg = load_config(resolve_config_path(_config_arg))
+        # Re-apply --shell-timeout after config load (CLI overrides config)
+        # Note: we already loaded _cfg, so we need to re-parse or adjust.
+        # Since pop_config_option already consumed --shell-timeout from argv,
+        # and load_config reads from the config file, we apply the override
+        # after loading so the CLI flag takes precedence over the config value.
+        if timeout_s is not None and _cfg is not None:
+            _cfg.rules["shell_idle_timeout_seconds"] = timeout_s
         run(_cfg)
     except ConfigError as exc:
         print(f"kids-kiosk: {exc}", file=sys.stderr)

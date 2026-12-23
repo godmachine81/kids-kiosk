@@ -1,64 +1,51 @@
 #!/usr/bin/env python3
-"""kid-motd — manage the rotating quote pack shown on the kiosk welcome screen.
-
-Quotes live in plain-text "packs" (one file per pack) under the configured
-quotes directory. The pack named by quotes.active_pack in the config file is
-the one the kiosk rotates through.
-
-Config resolution: --config PATH  >  $KIDS_KIOSK_CONFIG  >  ~/.config/kids-kiosk/config.json
-"""
-import random, sys
+import random
+import sys
 from pathlib import Path
 
-try:
-    from kidskiosk_config import (
-        ConfigError, ensure_parent_dir, load_config, pop_config_option,
-        read_quote_lines, resolve_config_path,
-    )
-except ImportError:
-    sys.exit("kids-kiosk: kidskiosk_config.py must be installed next to kid-motd (see README.md).")
+SCRIPT_DIR = Path(__file__).resolve().parent
+for p in (str(SCRIPT_DIR), "/usr/local/bin"):
+    if p not in sys.path:
+        sys.path.insert(0, p)
 
+import kidskiosk_config as kc
 
 def main() -> None:
-    argv, config_arg = pop_config_option(sys.argv[1:])
-    cfg = load_config(resolve_config_path(config_arg))
-    quotes_file = cfg.quotes_file
-    items = read_quote_lines(quotes_file)
-    cmd = argv[0] if argv else "count"
+    try:
+        args, cfg_arg = kc.pop_config_option(sys.argv[1:])
+        cfg = kc.load_config(kc.resolve_config_path(cfg_arg))
+    except kc.ConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
-    if cmd == "add" and len(argv) > 1:
-        msg = " ".join(argv[1:]).strip()
+    motd_file = cfg.quotes_file
+    kc.ensure_parent_dir(motd_file)
+    cmd = args[0] if args else "count"
+    items = kc.read_quote_lines(motd_file)
+
+    if cmd == "add" and len(args) > 1:
+        msg = " ".join(args[1:]).strip()
         items.append(msg)
-        ensure_parent_dir(quotes_file)
-        quotes_file.write_text("\n".join(items) + "\n", encoding="utf-8")
+        motd_file.write_text("\n".join(items) + "\n", encoding="utf-8")
         print(f"[ADDED] Quote #{len(items)}: {msg}")
-    elif cmd == "del" and len(argv) > 1 and argv[1].isdigit():
-        idx = int(argv[1]) - 1
+    elif cmd == "del" and len(args) > 1 and args[1].isdigit():
+        idx = int(args[1]) - 1
         if 0 <= idx < len(items):
             removed = items.pop(idx)
-            quotes_file.write_text("\n".join(items) + "\n", encoding="utf-8")
-            print(f"[DELETED] #{idx+1}: {removed}")
+            motd_file.write_text("\n".join(items) + "\n", encoding="utf-8")
+            print(f"[DELETED] #{idx + 1}: {removed}")
     elif cmd == "list":
-        n = int(argv[1]) if len(argv) > 1 and argv[1].isdigit() else 15
+        n = int(args[1]) if len(args) > 1 and args[1].isdigit() else 15
         for i, line in enumerate(items[-n:], len(items) - min(n, len(items)) + 1):
             print(f"{i}. {line}")
     elif cmd == "preview":
         print(random.choice(items) if items else "No quotes found.")
     elif cmd == "packs":
-        quotes_dir: Path = cfg.paths.quotes_dir
-        packs = sorted(p.stem for p in quotes_dir.glob("*.txt")) if quotes_dir.is_dir() else []
-        if not packs:
-            print(f"No quote packs found in {quotes_dir}")
-        for name in packs:
-            marker = "  (active)" if name == cfg.quotes["active_pack"] else ""
-            print(f"  {name}{marker}")
+        active_stem = motd_file.stem
+        for stem in sorted({p.stem for p in cfg.paths.quotes_dir.glob("*.txt")} | {active_stem}):
+            print(f"{stem}{'  (active)' if stem == active_stem else ''}")
     else:
         print(f"Total rotating quotes/presets: {len(items)}")
 
-
 if __name__ == "__main__":
-    try:
-        main()
-    except ConfigError as exc:
-        print(f"kids-kiosk: {exc}", file=sys.stderr)
-        sys.exit(1)
+    main()

@@ -24,7 +24,9 @@
     "allow_shell_login": true,
     "shell_login_key": "5",
     "quote_key": "r",
-    "launcher": "/usr/local/bin/gnome-kiosk-launch"
+    "launcher": "/usr/local/bin/gnome-kiosk-launch",
+    "shell_pin_required": true,
+    "shell_idle_timeout_seconds": 180
   },
 
   "quotes": {
