@@ -104,7 +104,7 @@ DEFAULT_AIBRIDGE_MONITOR: dict = {
 
 # Running kiosk build tag. Appended to the green attribution footer in
 # kids-kiosk-ui so the active deployed build is always visible on tty1.
-VERSION = "v1.2.4"
+VERSION = "v1.2.5"
 
 
 class ConfigError(Exception):

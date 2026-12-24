@@ -1091,14 +1091,14 @@ class TestLoggedInLabelAndFooter(unittest.TestCase):
         with launch_ui(env, config=config_path(env), cols=200, rows=40) as ui:
             # Wait for the version tag in the footer (full frame incl. bottom
             # row) rather than the mid-screen menu line.
-            self.assertTrue(ui.read_until("v1.2.4"), "footer version tag never rendered")
+            self.assertTrue(ui.read_until("v1.2.5"), "footer version tag never rendered")
             screen = strip_ansi(ui.buf)
             # IRONCORE LABS ASCII header preserved.
             self.assertIn("I R O N C O R E", screen)
             # Green attribution footer preserved.
             self.assertIn("IRONCore Labs", screen)
             # Running version tag appended to the footer.
-            self.assertIn("v1.2.4", screen)
+            self.assertIn("v1.2.5", screen)
             self.assertIn("•", screen)
 
 
